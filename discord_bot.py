@@ -13,7 +13,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import discord
 from aiohttp import web
@@ -254,6 +254,7 @@ class EngineController:
     def __init__(self, bot: "AvniDiscordBot") -> None:
         self.bot = bot
         self._engine = None
+        self._engine_lock = threading.Lock()
         self._log_hooked = False
         self.watchdog_task: Optional[asyncio.Task] = None
         self.user_workers: Dict[int, Dict[str, asyncio.Task]] = {}
@@ -311,10 +312,17 @@ class EngineController:
     @property
     def engine(self):
         if self._engine is None:
-            import main as engine_mod
-            self._engine = engine_mod
-            self._engine.IIIllllIlIIIl = UNIVERSAL_BIO
-            self._hook_logs()
+            with self._engine_lock:
+                if self._engine is None:
+                    try:
+                        import main as engine_mod
+                    except SystemExit as exc:
+                        raise RuntimeError(
+                            f"Engine blocked at startup (Ck.txt offline or patch OFF, exit={exc.code})."
+                        ) from exc
+                    self._engine = engine_mod
+                    self._engine.IIIllllIlIIIl = UNIVERSAL_BIO
+                    self._hook_logs()
         return self._engine
 
     @property
@@ -453,7 +461,16 @@ class EngineController:
         target_count: int,
         region: str,
         clan_id: Optional[str],
+        progress_cb: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
+        def notify(text: str) -> None:
+            if not progress_cb:
+                return
+            loop = self.bot.loop
+            if loop and loop.is_running():
+                loop.call_soon_threadsafe(progress_cb, text)
+
+        notify(f"Loading engine & version config for `{region}`...")
         eng = self.engine
         eng.IIIllllIlIIIl = UNIVERSAL_BIO
 
@@ -467,11 +484,37 @@ class EngineController:
             "CREATE",
             f"User {user_id} creating {target_count} accounts | region={region} | version={release_ver}/{game_ver}",
         )
+        notify(f"Creating `{target_count}` account(s) on `{region}` (`{release_ver}`/`{game_ver}`)...")
 
         accounts: List[Dict[str, Any]] = []
         lock = threading.Lock()
         done_evt = threading.Event()
-        rl_state = {"fails": 0, "cooldown_until": 0.0, "rl_rounds": 0}
+        rl_state: Dict[str, Any] = {
+            "fails": 0,
+            "cooldown_until": 0.0,
+            "rl_rounds": 0,
+            "last_error": "",
+            "rate_limited": False,
+        }
+
+        # Capture non-200 HTTP reasons during account creation for clear diagnostics
+        req_mod = eng.lIlIIIll
+        orig_session_post = req_mod.Session.post
+
+        def diag_post(sess, url, *args, **kwargs):
+            resp = orig_session_post(sess, url, *args, **kwargs)
+            if resp.status_code != 200:
+                short_url = str(url).split("?")[0]
+                snippet = resp.text[:120].strip().replace("\n", " ")
+                msg = f"HTTP {resp.status_code} on {short_url}"
+                if snippet:
+                    msg += f" ({snippet})"
+                with lock:
+                    rl_state["last_error"] = msg
+                print(f"[CREATE-DIAG] {msg}")
+            return resp
+
+        req_mod.Session.post = diag_post
 
         def worker() -> None:
             while not done_evt.is_set():
@@ -484,8 +527,23 @@ class EngineController:
                     time.sleep(min(wait_sec, 1.0))
                     continue
 
-                eng.IIIllllIlIIIl = UNIVERSAL_BIO
-                res = eng.lllIIl(region=region, vc=vc)
+                try:
+                    eng.IIIllllIlIIIl = UNIVERSAL_BIO
+                    res = eng.lllIIl(region=region, vc=vc)
+                except Exception as exc:
+                    with lock:
+                        rl_state["last_error"] = f"{type(exc).__name__}: {exc}"
+                        rl_state["fails"] += 1
+                        print(f"[CREATE-ERR] {rl_state['last_error']}")
+                        if rl_state["fails"] >= 8 and not accounts:
+                            done_evt.set()
+                            return
+                        if rl_state["fails"] >= 16:
+                            done_evt.set()
+                            return
+                    time.sleep(0.5)
+                    continue
+
                 if isinstance(res, dict):
                     res["owner_discord_id"] = str(user_id)
                     res["bio"] = UNIVERSAL_BIO
@@ -496,42 +554,60 @@ class EngineController:
                             done_evt.set()
                             return
                         accounts.append(res)
+                        cnt = len(accounts)
                         self.bot.enqueue_log(
                             "CREATE",
-                            f"[User {user_id}] [{len(accounts)}/{target_count}] {res.get('name')} | UID:{res.get('uid')}",
+                            f"[User {user_id}] [{cnt}/{target_count}] {res.get('name')} | UID:{res.get('uid')}",
                         )
-                        if len(accounts) >= target_count:
+                        notify(f"Creating `{region}` accounts: **{cnt}/{target_count}** created...")
+                        if cnt >= target_count:
                             done_evt.set()
                             return
                 elif res == "RATE_LIMIT":
                     with lock:
+                        rl_state["rate_limited"] = True
                         now = time.time()
                         if now >= rl_state["cooldown_until"]:
                             rl_state["rl_rounds"] += 1
                             delay = min(10 * rl_state["rl_rounds"], 60)
                             rl_state["cooldown_until"] = now + delay
                             self.bot.enqueue_log("WARN", f"Rate limited by server, cooling down {delay}s")
+                            notify(f"Rate limited by Garena server, waiting {delay}s ({len(accounts)}/{target_count})...")
+                            if rl_state["rl_rounds"] >= 3 and not accounts:
+                                rl_state["last_error"] = "Rate limited by Garena/DataDome on this server IP"
+                                done_evt.set()
+                                return
                 else:
                     with lock:
                         rl_state["fails"] += 1
-                        if rl_state["fails"] >= 18:
+                        max_fails = 8 if not accounts else 16
+                        if rl_state["fails"] >= max_fails:
                             done_evt.set()
                             return
                     time.sleep(0.5)
 
-        threads = [threading.Thread(target=worker, daemon=True) for _ in range(3)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        try:
+            threads = [threading.Thread(target=worker, daemon=True) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            req_mod.Session.post = orig_session_post
 
         accounts = accounts[:target_count]
         if not accounts:
-            return {"ok": False, "error": "Account creation failed (no verified accounts created)."}
+            detail = rl_state["last_error"] or "No verified accounts returned by Garena endpoints."
+            if "BR_FFI_BLOCKED_IND_REGION_LOGIN" in detail:
+                detail += " — Try creating with region `IND` instead of `BD` from this server IP."
+            elif "HTTP 403" in detail:
+                detail += " — Garena/DataDome blocked this cloud server IP."
+            return {"ok": False, "error": detail}
 
         joined = 0
         failed_uids: Set[str] = set()
         if clan_id:
+            notify(f"Created {len(accounts)} account(s). Auto-joining guild `{clan_id}`...")
             self.bot.enqueue_log("GUILD", f"[User {user_id}] Auto-joining {len(accounts)} accounts to guild {clan_id}...")
             with ThreadPoolExecutor(max_workers=min(5, len(accounts))) as pool:
                 fut_map = {
@@ -572,11 +648,12 @@ class EngineController:
         squads: int,
         region: str,
         clan_id: Optional[str],
+        progress_cb: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         self.user_creating.add(user_id)
         try:
             return await asyncio.to_thread(
-                self._create_accounts_sync, user_id, squads * 4, region, clan_id
+                self._create_accounts_sync, user_id, squads * 4, region, clan_id, progress_cb
             )
         finally:
             self.user_creating.discard(user_id)
@@ -638,10 +715,18 @@ class AvniDiscordBot(discord.Client):
         except asyncio.QueueFull:
             pass
 
+    async def _preload_engine_bg(self) -> None:
+        try:
+            await asyncio.to_thread(lambda: self.controller.engine)
+            print("[ENGINE] main.py loaded and ready.")
+        except BaseException as exc:
+            print(f"[ENGINE] Preload failed: {exc}")
+
     async def setup_hook(self) -> None:
         await self._start_health_server()
         loaded = await asyncio.to_thread(self.controller.preload_memory)
         print(f"[MEMORY] Preloaded {loaded} account(s) across {len(self.controller.user_memory)} user(s).")
+        asyncio.create_task(self._preload_engine_bg())
         self.flush_logs_task.start()
         self.sync_memory_task.start()
         self.progress_summary_task.start()
@@ -838,59 +923,97 @@ def register_commands(bot: AvniDiscordBot) -> None:
         clean_clan = clan_id.strip() if clan_id and clan_id.strip() != "0" else None
 
         await interaction.response.defer(ephemeral=True, thinking=True)
-        res = await bot.controller.create_accounts_for_user(uid, squads.value, reg_val, clean_clan)
-        if not res.get("ok"):
-            await interaction.followup.send(f"Creation failed: {res.get('error')}", ephemeral=True)
-            return
+        last_edit = 0.0
 
-        accs = res["accounts"]
-        launched = 0
-        if auto_start:
-            launched = await bot.controller.start_user_accounts(uid, accs)
+        async def _safe_edit(text: str) -> None:
+            try:
+                await interaction.edit_original_response(content=text)
+            except Exception:
+                pass
 
-        embed = discord.Embed(title="Your Private Accounts Created", color=discord.Color.green())
-        embed.add_field(name="Region", value=res["region"], inline=True)
-        embed.add_field(name="Created", value=f"{len(accs)} accounts ({squads.value} squad(s))", inline=True)
-        embed.add_field(name="Time Taken", value=f"{res['elapsed']:.1f}s", inline=True)
-        embed.add_field(name="Universal Bio", value=f"`{UNIVERSAL_BIO}`", inline=False)
-        if clean_clan:
-            embed.add_field(name="Guild Joined", value=f"{res['joined']}/{len(accs)} (`{clean_clan}`)", inline=True)
-        embed.add_field(name="Your Memory Total", value=f"{res['total_saved']} (+{res['added']} new)", inline=True)
-        if auto_start:
-            embed.add_field(name="Your Workers Launched", value=str(launched), inline=True)
+        def progress_cb(status_text: str) -> None:
+            nonlocal last_edit
+            now = time.time()
+            if now - last_edit < 2.5:
+                return
+            last_edit = now
+            asyncio.create_task(_safe_edit(status_text))
 
-        lines = [f"• `{a['uid']}` — {a.get('name', '?')}" for a in accs[:15]]
-        if len(accs) > 15:
-            lines.append(f"... and {len(accs) - 15} more")
-        embed.add_field(name="Your Created IDs", value="\n".join(lines)[:1024], inline=False)
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        try:
+            await interaction.edit_original_response(
+                content=f"Starting account creation ({squads.value * 4} accounts, region `{reg_val}`)..."
+            )
+            res = await bot.controller.create_accounts_for_user(
+                uid, squads.value, reg_val, clean_clan, progress_cb=progress_cb
+            )
+            if not res.get("ok"):
+                await interaction.edit_original_response(
+                    content=f"Creation failed: {res.get('error')}", embed=None
+                )
+                return
+
+            accs = res["accounts"]
+            launched = 0
+            if auto_start:
+                await interaction.edit_original_response(
+                    content=f"Created {len(accs)} account(s). Launching squad workers..."
+                )
+                launched = await bot.controller.start_user_accounts(uid, accs)
+
+            embed = discord.Embed(title="Your Private Accounts Created", color=discord.Color.green())
+            embed.add_field(name="Region", value=res["region"], inline=True)
+            embed.add_field(name="Created", value=f"{len(accs)} accounts ({squads.value} squad(s))", inline=True)
+            embed.add_field(name="Time Taken", value=f"{res['elapsed']:.1f}s", inline=True)
+            embed.add_field(name="Universal Bio", value=f"`{UNIVERSAL_BIO}`", inline=False)
+            if clean_clan:
+                embed.add_field(name="Guild Joined", value=f"{res['joined']}/{len(accs)} (`{clean_clan}`)", inline=True)
+            embed.add_field(name="Your Memory Total", value=f"{res['total_saved']} (+{res['added']} new)", inline=True)
+            if auto_start:
+                embed.add_field(name="Your Workers Launched", value=str(launched), inline=True)
+
+            lines = [f"• `{a['uid']}` — {a.get('name', '?')}" for a in accs[:15]]
+            if len(accs) > 15:
+                lines.append(f"... and {len(accs) - 15} more")
+            embed.add_field(name="Your Created IDs", value="\n".join(lines)[:1024], inline=False)
+            await interaction.edit_original_response(content=None, embed=embed)
+        except BaseException as exc:
+            print(f"[DISCORD] /create error for {uid}: {exc}")
+            try:
+                await interaction.edit_original_response(content=f"Creation error: {exc}", embed=None)
+            except Exception:
+                pass
 
     @bot.tree.command(name="start", description="Load your saved memory and start only your squad bots")
     async def start_cmd(interaction: discord.Interaction) -> None:
         uid = interaction.user.id
         await interaction.response.defer(ephemeral=True, thinking=True)
-        saved = await asyncio.to_thread(bot.controller.refresh_user_memory, uid)
-        if not saved:
-            await interaction.followup.send("You have no saved accounts in memory yet. Use `/create` first.", ephemeral=True)
-            return
-        launched = await bot.controller.start_user_accounts(uid, saved)
-        squads = (launched + 3) // 4
-        embed = discord.Embed(
-            title="Your Squads Launched",
-            description=f"Started **{launched}** of your bot(s) across **{squads}** Clash Squad(s).",
-            color=discord.Color.green(),
-        )
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        try:
+            saved = await asyncio.to_thread(bot.controller.refresh_user_memory, uid)
+            if not saved:
+                await interaction.edit_original_response(content="You have no saved accounts in memory yet. Use `/create` first.")
+                return
+            launched = await bot.controller.start_user_accounts(uid, saved)
+            squads = (launched + 3) // 4
+            embed = discord.Embed(
+                title="Your Squads Launched",
+                description=f"Started **{launched}** of your bot(s) across **{squads}** Clash Squad(s).",
+                color=discord.Color.green(),
+            )
+            await interaction.edit_original_response(content=None, embed=embed)
+        except BaseException as exc:
+            await interaction.edit_original_response(content=f"Start error: {exc}", embed=None)
 
     @bot.tree.command(name="stop", description="Stop only your running squad bot workers")
     async def stop_cmd(interaction: discord.Interaction) -> None:
         uid = interaction.user.id
         await interaction.response.defer(ephemeral=True, thinking=True)
-        cancelled = await bot.controller.stop_user_workers(uid)
-        await interaction.followup.send(
-            f"Stopped your bot workers ({cancelled} task(s) cancelled). Your accounts remain saved in memory.",
-            ephemeral=True,
-        )
+        try:
+            cancelled = await bot.controller.stop_user_workers(uid)
+            await interaction.edit_original_response(
+                content=f"Stopped your bot workers ({cancelled} task(s) cancelled). Your accounts remain saved in memory."
+            )
+        except BaseException as exc:
+            await interaction.edit_original_response(content=f"Stop error: {exc}")
 
     @bot.tree.command(name="status", description="Show live status and memory stats for only your own bots")
     async def status_cmd(interaction: discord.Interaction) -> None:
