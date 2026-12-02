@@ -45,6 +45,56 @@ def _strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", str(text)).strip()
 
 
+async def _await_sock_fd(loop: Any, sock: Any, is_write: bool, op: Callable[[], Any]) -> Any:
+    """Wait for a non-blocking socket operation using selector reader/writer callbacks."""
+    try:
+        return op()
+    except (BlockingIOError, InterruptedError):
+        pass
+    fd = sock.fileno()
+    fut = loop.create_future()
+    reg = loop.add_writer if is_write else loop.add_reader
+    unreg = loop.remove_writer if is_write else loop.remove_reader
+
+    def _on_ready() -> None:
+        if fut.done():
+            unreg(fd)
+            return
+        try:
+            res = op()
+        except (BlockingIOError, InterruptedError):
+            return
+        except BaseException as exc:
+            unreg(fd)
+            fut.set_exception(exc)
+        else:
+            unreg(fd)
+            fut.set_result(res)
+
+    def _on_done(_fut: asyncio.Future) -> None:
+        try:
+            unreg(fd)
+        except Exception:
+            pass
+
+    fut.add_done_callback(_on_done)
+    reg(fd, _on_ready)
+    return await fut
+
+
+def _ensure_udp_loop_methods() -> None:
+    """Polyfill asyncio loop.sock_sendto and loop.sock_recvfrom on Python < 3.11."""
+    base = asyncio.BaseEventLoop
+    if not hasattr(base, "sock_sendto"):
+        async def sock_sendto(self, sock, data, address):
+            return await _await_sock_fd(self, sock, True, lambda: sock.sendto(data, address))
+        base.sock_sendto = sock_sendto
+    if not hasattr(base, "sock_recvfrom"):
+        async def sock_recvfrom(self, sock, bufsize):
+            return await _await_sock_fd(self, sock, False, lambda: sock.recvfrom(bufsize))
+        base.sock_recvfrom = sock_recvfrom
+
+
 def _load_env_file() -> None:
     if not ENV_PATH.exists():
         return
@@ -475,6 +525,7 @@ class EngineController:
         return total
 
     async def start_user_accounts(self, user_id: int, account_dicts: List[Dict[str, Any]]) -> int:
+        _ensure_udp_loop_methods()
         eng = self.engine
         eng.IIIllllIlIIIl = UNIVERSAL_BIO
         await self.stop_user_workers(user_id)
@@ -914,6 +965,7 @@ class AvniDiscordBot(discord.Client):
             print(f"[ENGINE] Preload failed: {exc}")
 
     async def setup_hook(self) -> None:
+        _ensure_udp_loop_methods()
         await self._start_health_server()
         loaded = await asyncio.to_thread(self.controller.preload_memory)
         print(f"[MEMORY] Preloaded {loaded} account(s) across {len(self.controller.user_memory)} user(s).")
@@ -1482,6 +1534,7 @@ def register_commands(bot: AvniDiscordBot) -> None:
 
 
 def run() -> None:
+    _ensure_udp_loop_methods()
     cfg = load_config()
     token = str(cfg.get("discord_token", "")).strip()
     if not token or token == "YOUR_DISCORD_BOT_TOKEN":
