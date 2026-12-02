@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import discord
 from aiohttp import web
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import tasks
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -582,12 +582,13 @@ class EngineController:
             self.user_creating.discard(user_id)
 
 
-class AvniDiscordBot(commands.Bot):
+class AvniDiscordBot(discord.Client):
     """Discord bot wrapping the Free Fire glory & squad engine with per-user isolation."""
 
     def __init__(self, config: Dict[str, Any]) -> None:
         intents = discord.Intents.default()
-        super().__init__(command_prefix="!", intents=intents)
+        super().__init__(intents=intents)
+        self.tree = app_commands.CommandTree(self)
         self.config = config
         self.controller = EngineController(self)
         self.log_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=300)
