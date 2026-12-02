@@ -1,0 +1,17 @@
+# Environment / secrets
+.env
+.env.*
+
+# Runtime account memory & logs
+accounts.json
+user_accounts/
+setup.log
+*.tmp
+
+# Backups & OS/Python artifacts
+main.py.bak
+*.bak
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store

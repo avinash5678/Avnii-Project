@@ -1,0 +1,986 @@
+"""Discord bot controller for Avni Project (UNLIMITED GLORY BOT).
+
+Supports multi-user isolation: every Discord user creates, remembers, and
+deletes only their own accounts (persisted per-user in
+user_accounts/<discord_user_id>.json with isolated squad IDs and ephemeral
+responses), with universal bio `[yt:mortaliskai]`.
+"""
+import asyncio
+import json
+import os
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+ENV_PATH = BASE_DIR / ".env"
+USER_ACCOUNTS_DIR = BASE_DIR / "user_accounts"
+SQUAD_MAP_PATH = USER_ACCOUNTS_DIR / "_squad_map.json"
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+UNIVERSAL_BIO = "[yt:mortaliskai]"
+SQUAD_BLOCK_SIZE = 100  # Squad IDs reserved per Discord user (up to 400 accounts/user)
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "discord_token": "YOUR_DISCORD_BOT_TOKEN",
+    "allowed_user_ids": [],
+    "log_channel_id": 0,
+    "guild_id": 0,
+    "default_region": "BD",
+}
+
+_STORAGE_LOCK = threading.Lock()
+
+
+def _strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", str(text)).strip()
+
+
+def _load_env_file() -> None:
+    if not ENV_PATH.exists():
+        return
+    for raw_line in ENV_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+
+
+def load_config() -> Dict[str, Any]:
+    _load_env_file()
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cfg.update(data)
+        except Exception as exc:
+            print(f"[WARN] Failed to read config.json: {exc}")
+    else:
+        save_config(cfg)
+
+    env_token = os.environ.get("DISCORD_TOKEN", "").strip()
+    if env_token:
+        cfg["discord_token"] = env_token
+    return cfg
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(CONFIG_PATH)
+
+
+def _format_uptime(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    hrs, rem = divmod(secs, 3600)
+    mins, secs = divmod(rem, 60)
+    return f"{hrs}h {mins}m {secs}s" if hrs else f"{mins}m {secs}s"
+
+
+def _ensure_user_dir() -> None:
+    USER_ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(USER_ACCOUNTS_DIR, 0o700)
+    except OSError:
+        pass
+
+
+def _user_file(user_id: int) -> Path:
+    uid_int = int(user_id)
+    _ensure_user_dir()
+    return USER_ACCOUNTS_DIR / f"{uid_int}.json"
+
+
+def _write_user_list_unlocked(path: Path, accounts: List[Dict[str, Any]]) -> None:
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(accounts, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(path)
+
+
+def _read_user_list_unlocked(path: Path) -> List[Dict[str, Any]]:
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [
+        a for a in raw
+        if isinstance(a, dict) and str(a.get("uid", "")).strip() and str(a.get("password", "")).strip()
+    ]
+
+
+def load_user_accounts(user_id: int) -> List[Dict[str, Any]]:
+    path = _user_file(user_id)
+    with _STORAGE_LOCK:
+        return _read_user_list_unlocked(path)
+
+
+def save_user_accounts(user_id: int, new_accounts: List[Dict[str, Any]]) -> Tuple[int, int]:
+    """Merge/persist created accounts into the user's private memory file."""
+    path = _user_file(user_id)
+    with _STORAGE_LOCK:
+        existing = _read_user_list_unlocked(path)
+        by_uid: Dict[str, Dict[str, Any]] = {str(a["uid"]): a for a in existing}
+        added = 0
+        for acc in new_accounts:
+            uid = str(acc.get("uid", "")).strip()
+            if not uid:
+                continue
+            prev = by_uid.get(uid, {})
+            if uid not in by_uid:
+                added += 1
+            merged_acc = dict(prev)
+            merged_acc.update(acc)
+            merged_acc.setdefault("total_matches", int(prev.get("total_matches", 0)))
+            merged_acc.setdefault("total_exp_gained", int(prev.get("total_exp_gained", 0)))
+            by_uid[uid] = merged_acc
+
+        merged = list(by_uid.values())
+        _write_user_list_unlocked(path, merged)
+        return added, len(merged)
+
+
+def update_user_account_stats(user_id: int, stats_by_uid: Dict[str, Dict[str, Any]]) -> None:
+    """Persist live match/EXP/level metrics into the user's private memory file."""
+    if not stats_by_uid:
+        return
+    path = _user_file(user_id)
+    with _STORAGE_LOCK:
+        existing = _read_user_list_unlocked(path)
+        if not existing:
+            return
+        changed = False
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+        for acc in existing:
+            uid = str(acc.get("uid", ""))
+            live = stats_by_uid.get(uid)
+            if not live:
+                continue
+            run_matches = int(live.get("matches", 0))
+            run_exp = int(live.get("gained_exp", 0))
+            base_matches = int(acc.get("_session_base_matches", acc.get("total_matches", 0)))
+            base_exp = int(acc.get("_session_base_exp", acc.get("total_exp_gained", 0)))
+            # Track cumulative totals across restarts without double-counting in one run
+            if "_session_run_id" not in acc or acc["_session_run_id"] != live.get("_run_id"):
+                acc["_session_run_id"] = live.get("_run_id")
+                acc["_session_base_matches"] = int(acc.get("total_matches", 0))
+                acc["_session_base_exp"] = int(acc.get("total_exp_gained", 0))
+                base_matches = acc["_session_base_matches"]
+                base_exp = acc["_session_base_exp"]
+
+            new_total_matches = base_matches + run_matches
+            new_total_exp = base_exp + run_exp
+            if (
+                new_total_matches != acc.get("total_matches")
+                or new_total_exp != acc.get("total_exp_gained")
+                or live.get("level") != acc.get("level")
+                or live.get("status") != acc.get("last_status")
+            ):
+                acc["total_matches"] = new_total_matches
+                acc["total_exp_gained"] = new_total_exp
+                if live.get("level") is not None:
+                    acc["level"] = live.get("level")
+                if live.get("exp") is not None:
+                    acc["exp"] = live.get("exp")
+                acc["last_status"] = str(live.get("status", "OFFLINE"))
+                acc["last_seen"] = now_str
+                changed = True
+        if changed:
+            _write_user_list_unlocked(path, existing)
+
+
+def delete_user_accounts(user_id: int, target_uids: Optional[Set[str]] = None) -> Tuple[int, int]:
+    """Delete specified UIDs (or all if target_uids is None) from a user's private memory."""
+    path = _user_file(user_id)
+    with _STORAGE_LOCK:
+        existing = _read_user_list_unlocked(path)
+        if not existing:
+            return 0, 0
+        if target_uids is None:
+            deleted = len(existing)
+            _write_user_list_unlocked(path, [])
+            return deleted, 0
+
+        kept = [a for a in existing if str(a.get("uid", "")) not in target_uids]
+        deleted = len(existing) - len(kept)
+        if deleted:
+            _write_user_list_unlocked(path, kept)
+        return deleted, len(kept)
+
+
+def get_user_squad_base(user_id: int) -> int:
+    key = str(int(user_id))
+    _ensure_user_dir()
+    with _STORAGE_LOCK:
+        mapping: Dict[str, int] = {}
+        if SQUAD_MAP_PATH.exists():
+            try:
+                data = json.loads(SQUAD_MAP_PATH.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    mapping = {str(k): int(v) for k, v in data.items()}
+            except Exception:
+                mapping = {}
+
+        if key not in mapping:
+            next_base = (max(mapping.values()) + SQUAD_BLOCK_SIZE) if mapping else 0
+            mapping[key] = next_base
+            tmp = SQUAD_MAP_PATH.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(mapping, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(SQUAD_MAP_PATH)
+        return mapping[key]
+
+
+class EngineController:
+    """Manages per-user workers, isolated squad slots, persistent memory, and logs."""
+
+    def __init__(self, bot: "AvniDiscordBot") -> None:
+        self.bot = bot
+        self._engine = None
+        self._log_hooked = False
+        self.watchdog_task: Optional[asyncio.Task] = None
+        self.user_workers: Dict[int, Dict[str, asyncio.Task]] = {}
+        self.user_started_at: Dict[int, float] = {}
+        self.user_run_id: Dict[int, str] = {}
+        self.user_creating: Set[int] = set()
+        self.user_memory: Dict[int, Dict[str, Dict[str, Any]]] = {}
+        self.last_match_report: int = 0
+        self.last_exp_report: int = 0
+
+    def preload_memory(self) -> int:
+        """Load all saved user_accounts/*.json into in-memory cache on startup."""
+        _ensure_user_dir()
+        total_accounts = 0
+        for fp in USER_ACCOUNTS_DIR.glob("*.json"):
+            if fp.name.startswith("_"):
+                continue
+            try:
+                user_id = int(fp.stem)
+            except ValueError:
+                continue
+            accs = load_user_accounts(user_id)
+            self.user_memory[user_id] = {str(a["uid"]): a for a in accs}
+            total_accounts += len(accs)
+        return total_accounts
+
+    def refresh_user_memory(self, user_id: int) -> List[Dict[str, Any]]:
+        accs = load_user_accounts(user_id)
+        self.user_memory[user_id] = {str(a["uid"]): a for a in accs}
+        return accs
+
+    def sync_user_stats(self, user_id: int) -> None:
+        if self._engine is None:
+            return
+        workers = self.user_workers.get(user_id, {})
+        owned = set(self.user_memory.get(user_id, {}).keys()) | set(workers.keys())
+        if not owned:
+            return
+        run_id = self.user_run_id.get(user_id, "init")
+        stats_by_uid: Dict[str, Dict[str, Any]] = {}
+        for uid in owned:
+            live = self.state.accounts.get(uid)
+            if live:
+                copy_live = dict(live)
+                copy_live["_run_id"] = run_id
+                stats_by_uid[uid] = copy_live
+        if stats_by_uid:
+            update_user_account_stats(user_id, stats_by_uid)
+            self.refresh_user_memory(user_id)
+
+    def sync_all_stats(self) -> None:
+        for user_id in list(set(self.user_workers.keys()) | set(self.user_memory.keys())):
+            self.sync_user_stats(user_id)
+
+    @property
+    def engine(self):
+        if self._engine is None:
+            import main as engine_mod
+            self._engine = engine_mod
+            self._engine.IIIllllIlIIIl = UNIVERSAL_BIO
+            self._hook_logs()
+        return self._engine
+
+    @property
+    def state(self):
+        return self.engine.IIIllIll
+
+    def _hook_logs(self) -> None:
+        if self._log_hooked:
+            return
+        state = self._engine.IIIllIll
+        orig_log = state.log
+
+        def wrapped_log(msg: Any, level: str = "info") -> None:
+            orig_log(msg, level=level)
+            clean = _strip_ansi(msg)
+            if not clean:
+                return
+            loop = self.bot.loop
+            if loop and loop.is_running():
+                loop.call_soon_threadsafe(self.bot.enqueue_log, str(level).upper(), clean)
+
+        state.log = wrapped_log
+        self._log_hooked = True
+
+    def is_user_running(self, user_id: int) -> bool:
+        workers = self.user_workers.get(user_id, {})
+        return any(not t.done() for t in workers.values())
+
+    def is_any_running(self) -> bool:
+        return any(self.is_user_running(uid) for uid in list(self.user_workers))
+
+    async def stop_specific_user_workers(self, user_id: int, target_uids: Set[str]) -> int:
+        if self._engine is None or not target_uids:
+            return 0
+        self.sync_user_stats(user_id)
+        workers = self.user_workers.get(user_id, {})
+        cancelled = 0
+        to_await: List[asyncio.Task] = []
+        for uid in list(target_uids):
+            task = workers.pop(uid, None)
+            self.state.account_workers.pop(uid, None)
+            self.state.accounts.pop(uid, None)
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                    cancelled += 1
+                to_await.append(task)
+        if to_await:
+            await asyncio.gather(*to_await, return_exceptions=True)
+        if not workers:
+            self.user_workers.pop(user_id, None)
+            self.user_started_at.pop(user_id, None)
+        if not self.is_any_running() and self.watchdog_task and not self.watchdog_task.done():
+            self.watchdog_task.cancel()
+            await asyncio.gather(self.watchdog_task, return_exceptions=True)
+            self.watchdog_task = None
+        return cancelled
+
+    async def stop_user_workers(self, user_id: int) -> int:
+        if self._engine is None:
+            return 0
+        self.sync_user_stats(user_id)
+        workers = self.user_workers.pop(user_id, {})
+        cancelled = 0
+        tasks_to_await: List[asyncio.Task] = []
+        for uid, task in workers.items():
+            self.state.account_workers.pop(uid, None)
+            if not task.done():
+                task.cancel()
+                cancelled += 1
+            tasks_to_await.append(task)
+        if tasks_to_await:
+            await asyncio.gather(*tasks_to_await, return_exceptions=True)
+        self.user_started_at.pop(user_id, None)
+
+        if not self.is_any_running() and self.watchdog_task and not self.watchdog_task.done():
+            self.watchdog_task.cancel()
+            await asyncio.gather(self.watchdog_task, return_exceptions=True)
+            self.watchdog_task = None
+        return cancelled
+
+    async def stop_all_workers(self) -> int:
+        total = 0
+        for user_id in list(self.user_workers.keys()):
+            total += await self.stop_user_workers(user_id)
+        return total
+
+    async def start_user_accounts(self, user_id: int, account_dicts: List[Dict[str, Any]]) -> int:
+        eng = self.engine
+        eng.IIIllllIlIIIl = UNIVERSAL_BIO
+        await self.stop_user_workers(user_id)
+
+        squad_base = get_user_squad_base(user_id)
+        valid: List[tuple] = []
+        for idx, acc in enumerate(account_dicts):
+            uid = str(acc.get("uid", "")).strip()
+            pwd = str(acc.get("password", "")).strip()
+            if not uid or not pwd:
+                continue
+            reg = str(acc.get("region", "")).strip() or str(self.bot.config.get("default_region", "BD"))
+            clan = acc.get("clan_id")
+            squad_id = eng.lIIlllll(uid, preferred_index=squad_base * 4 + idx)
+            valid.append((uid, pwd, reg, clan, squad_id))
+
+        if not valid:
+            return 0
+
+        user_map: Dict[str, asyncio.Task] = {}
+        self.user_started_at[user_id] = time.time()
+        self.user_run_id[user_id] = str(time.time_ns())
+        for uid, pwd, reg, clan, squad_id in valid:
+            task = asyncio.create_task(
+                eng.IIIllllIIllI(
+                    uid,
+                    pwd,
+                    region_override=reg,
+                    clan_override=clan,
+                    squad_id=squad_id,
+                )
+            )
+            user_map[uid] = task
+            self.state.account_workers[uid] = task
+            await asyncio.sleep(0.25)
+
+        self.user_workers[user_id] = user_map
+        if not self.watchdog_task or self.watchdog_task.done():
+            self.watchdog_task = asyncio.create_task(eng.IIIIlIlIIl())
+
+        squad_count = len({s for *_, s in valid})
+        self.bot.enqueue_log("BOOT", f"User {user_id} launched {len(user_map)} bot(s) across {squad_count} Squad(s)")
+        return len(user_map)
+
+    def _create_accounts_sync(
+        self,
+        user_id: int,
+        target_count: int,
+        region: str,
+        clan_id: Optional[str],
+    ) -> Dict[str, Any]:
+        eng = self.engine
+        eng.IIIllllIlIIIl = UNIVERSAL_BIO
+
+        started_at = time.time()
+        vc = eng.llllIllI(region)
+        if not vc:
+            return {"ok": False, "error": f"Failed to fetch version config for {region}"}
+
+        release_ver, game_ver = vc[0], vc[1]
+        self.bot.enqueue_log(
+            "CREATE",
+            f"User {user_id} creating {target_count} accounts | region={region} | version={release_ver}/{game_ver}",
+        )
+
+        accounts: List[Dict[str, Any]] = []
+        lock = threading.Lock()
+        done_evt = threading.Event()
+        rl_state = {"fails": 0, "cooldown_until": 0.0, "rl_rounds": 0}
+
+        def worker() -> None:
+            while not done_evt.is_set():
+                with lock:
+                    if len(accounts) >= target_count:
+                        done_evt.set()
+                        return
+                    wait_sec = rl_state["cooldown_until"] - time.time()
+                if wait_sec > 0:
+                    time.sleep(min(wait_sec, 1.0))
+                    continue
+
+                eng.IIIllllIlIIIl = UNIVERSAL_BIO
+                res = eng.lllIIl(region=region, vc=vc)
+                if isinstance(res, dict):
+                    res["owner_discord_id"] = str(user_id)
+                    res["bio"] = UNIVERSAL_BIO
+                    with lock:
+                        rl_state["fails"] = 0
+                        rl_state["rl_rounds"] = 0
+                        if len(accounts) >= target_count:
+                            done_evt.set()
+                            return
+                        accounts.append(res)
+                        self.bot.enqueue_log(
+                            "CREATE",
+                            f"[User {user_id}] [{len(accounts)}/{target_count}] {res.get('name')} | UID:{res.get('uid')}",
+                        )
+                        if len(accounts) >= target_count:
+                            done_evt.set()
+                            return
+                elif res == "RATE_LIMIT":
+                    with lock:
+                        now = time.time()
+                        if now >= rl_state["cooldown_until"]:
+                            rl_state["rl_rounds"] += 1
+                            delay = min(10 * rl_state["rl_rounds"], 60)
+                            rl_state["cooldown_until"] = now + delay
+                            self.bot.enqueue_log("WARN", f"Rate limited by server, cooling down {delay}s")
+                else:
+                    with lock:
+                        rl_state["fails"] += 1
+                        if rl_state["fails"] >= 18:
+                            done_evt.set()
+                            return
+                    time.sleep(0.5)
+
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        accounts = accounts[:target_count]
+        if not accounts:
+            return {"ok": False, "error": "Account creation failed (no verified accounts created)."}
+
+        joined = 0
+        failed_uids: Set[str] = set()
+        if clan_id:
+            self.bot.enqueue_log("GUILD", f"[User {user_id}] Auto-joining {len(accounts)} accounts to guild {clan_id}...")
+            with ThreadPoolExecutor(max_workers=min(5, len(accounts))) as pool:
+                fut_map = {
+                    pool.submit(eng.llIIIlIIlIllII, a["uid"], a["password"], clan_id, region): a
+                    for a in accounts
+                }
+                for fut in as_completed(fut_map):
+                    acc = fut_map[fut]
+                    try:
+                        ok, info = fut.result()
+                    except Exception as exc:
+                        ok, info = False, str(exc)
+                    if ok:
+                        joined += 1
+                    else:
+                        failed_uids.add(str(acc["uid"]))
+                        self.bot.enqueue_log("WARN", f"Guild join failed for {acc['uid']}: {info}")
+            for acc in accounts:
+                acc["clan_id"] = str(clan_id) if str(acc["uid"]) not in failed_uids else ""
+
+        added, total_saved = save_user_accounts(user_id, accounts)
+        self.refresh_user_memory(user_id)
+        return {
+            "ok": True,
+            "accounts": accounts,
+            "added": added,
+            "total_saved": total_saved,
+            "joined": joined,
+            "clan_id": clan_id,
+            "region": region,
+            "elapsed": time.time() - started_at,
+            "bio": UNIVERSAL_BIO,
+        }
+
+    async def create_accounts_for_user(
+        self,
+        user_id: int,
+        squads: int,
+        region: str,
+        clan_id: Optional[str],
+    ) -> Dict[str, Any]:
+        self.user_creating.add(user_id)
+        try:
+            return await asyncio.to_thread(
+                self._create_accounts_sync, user_id, squads * 4, region, clan_id
+            )
+        finally:
+            self.user_creating.discard(user_id)
+
+
+class AvniDiscordBot(commands.Bot):
+    """Discord bot wrapping the Free Fire glory & squad engine with per-user isolation."""
+
+    def __init__(self, config: Dict[str, Any]) -> None:
+        intents = discord.Intents.default()
+        super().__init__(command_prefix="!", intents=intents)
+        self.config = config
+        self.controller = EngineController(self)
+        self.log_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=300)
+
+    def is_admin(self, interaction: discord.Interaction) -> bool:
+        allowed = [int(x) for x in self.config.get("allowed_user_ids", []) if str(x).isdigit()]
+        if allowed and interaction.user.id in allowed:
+            return True
+        if interaction.guild and isinstance(interaction.user, discord.Member):
+            return interaction.user.guild_permissions.administrator
+        return False
+
+    def enqueue_log(self, level: str, message: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] [{level}] {message}"
+        if self.log_queue.full():
+            try:
+                self.log_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            self.log_queue.put_nowait(line)
+        except asyncio.QueueFull:
+            pass
+
+    async def setup_hook(self) -> None:
+        loaded = await asyncio.to_thread(self.controller.preload_memory)
+        print(f"[MEMORY] Preloaded {loaded} account(s) across {len(self.controller.user_memory)} user(s).")
+        self.flush_logs_task.start()
+        self.sync_memory_task.start()
+        self.progress_summary_task.start()
+        guild_id = int(self.config.get("guild_id") or 0)
+        if guild_id:
+            guild = discord.Object(id=guild_id)
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
+        else:
+            await self.tree.sync()
+
+    async def on_ready(self) -> None:
+        print(f"[DISCORD] Logged in as {self.user} (ID: {self.user.id})")
+        ch_id = int(self.config.get("log_channel_id") or 0)
+        if ch_id:
+            ch = self.get_channel(ch_id)
+            if isinstance(ch, discord.abc.Messageable):
+                embed = discord.Embed(
+                    title="Avnii Project Bot Online",
+                    description=(
+                        "Every user can create, store in memory, manage, and delete their own private accounts.\n"
+                        f"Universal bio: `{UNIVERSAL_BIO}`\n"
+                        "Commands: `/create`, `/start`, `/status`, `/stop`, `/accounts`, `/delete`"
+                    ),
+                    color=discord.Color.teal(),
+                )
+                await ch.send(embed=embed)
+
+    @tasks.loop(seconds=3.0)
+    async def flush_logs_task(self) -> None:
+        ch_id = int(self.config.get("log_channel_id") or 0)
+        if not ch_id or self.log_queue.empty():
+            return
+        ch = self.get_channel(ch_id)
+        if not isinstance(ch, discord.abc.Messageable):
+            return
+
+        batch: List[str] = []
+        total_len = 0
+        while not self.log_queue.empty():
+            line = self.log_queue.get_nowait()
+            if total_len + len(line) + 1 > 1850:
+                await ch.send(f"```text\n{chr(10).join(batch)}\n```")
+                batch = [line]
+                total_len = len(line)
+            else:
+                batch.append(line)
+                total_len += len(line) + 1
+        if batch:
+            await ch.send(f"```text\n{chr(10).join(batch)}\n```")
+
+    @tasks.loop(seconds=60.0)
+    async def sync_memory_task(self) -> None:
+        if self.controller.is_any_running():
+            await asyncio.to_thread(self.controller.sync_all_stats)
+
+    @tasks.loop(minutes=5.0)
+    async def progress_summary_task(self) -> None:
+        ch_id = int(self.config.get("log_channel_id") or 0)
+        if not ch_id or not self.controller.is_any_running():
+            return
+        ch = self.get_channel(ch_id)
+        if not isinstance(ch, discord.abc.Messageable):
+            return
+        st = self.controller.state
+        if (
+            st.total_matches == self.controller.last_match_report
+            and st.total_exp_gained == self.controller.last_exp_report
+        ):
+            return
+        self.controller.last_match_report = st.total_matches
+        self.controller.last_exp_report = st.total_exp_gained
+        embed = discord.Embed(
+            title="Periodic Glory & Match Summary",
+            color=discord.Color.teal(),
+            timestamp=discord.utils.utcnow(),
+        )
+        embed.add_field(name="Active Users", value=str(len(self.controller.user_workers)), inline=True)
+        embed.add_field(name="Total Active Bots", value=str(len(st.account_workers)), inline=True)
+        embed.add_field(name="Matches Started / Done", value=f"{st.matches_started} / {st.total_matches}", inline=True)
+        embed.add_field(name="Total EXP Gained", value=f"+{st.total_exp_gained}", inline=True)
+        await ch.send(embed=embed)
+
+    async def close(self) -> None:
+        await self.controller.stop_all_workers()
+        await super().close()
+
+    @flush_logs_task.before_loop
+    @sync_memory_task.before_loop
+    @progress_summary_task.before_loop
+    async def _wait_ready(self) -> None:
+        await self.wait_until_ready()
+
+    def build_user_status_embed(self, user_id: int) -> discord.Embed:
+        self.controller.sync_user_stats(user_id)
+        saved = self.controller.refresh_user_memory(user_id)
+        running = self.controller.is_user_running(user_id)
+        creating = user_id in self.controller.user_creating
+        color = discord.Color.green() if running else discord.Color.orange()
+        embed = discord.Embed(
+            title="Your Private Squad & Memory Status",
+            color=color,
+            timestamp=discord.utils.utcnow(),
+        )
+
+        active_workers = self.controller.user_workers.get(user_id, {})
+        if not saved and not active_workers:
+            embed.description = (
+                "No accounts in your memory yet. Use `/create` to generate your own accounts."
+            )
+            return embed
+
+        st = self.controller.state if self.controller._engine is not None else None
+        online = 0
+        in_match = 0
+        preview_lines: List[str] = []
+        total_matches = 0
+        total_exp = 0
+
+        for acc in saved:
+            uid = str(acc.get("uid"))
+            live = st.accounts.get(uid) if st else None
+            status = str(live.get("status") if live else acc.get("last_status", "SAVED"))
+            if running and status.upper() in ("ONLINE", "IN_MATCH", "SEARCHING"):
+                online += 1
+            if running and status.upper() == "IN_MATCH":
+                in_match += 1
+            m_count = int(acc.get("total_matches", 0))
+            e_count = int(acc.get("total_exp_gained", 0))
+            total_matches += m_count
+            total_exp += e_count
+            if len(preview_lines) < 15:
+                preview_lines.append(
+                    f"• `{uid}` | {acc.get('name', '?')} | {status} | M:{m_count} | +EXP:{e_count}"
+                )
+
+        if len(saved) > 15:
+            preview_lines.append(f"... and {len(saved) - 15} more account(s)")
+
+        started_at = self.controller.user_started_at.get(user_id)
+        uptime_str = _format_uptime(time.time() - started_at) if running and started_at else "0s"
+
+        embed.add_field(name="State", value="Creating" if creating else ("Running" if running else "Stopped"), inline=True)
+        embed.add_field(name="Uptime", value=uptime_str, inline=True)
+        embed.add_field(name="Your Workers", value=f"{len(active_workers)} active ({online} online, {in_match} in match)", inline=True)
+        embed.add_field(name="Saved in Memory", value=f"{len(saved)} account(s)", inline=True)
+        embed.add_field(name="Lifetime Matches / EXP", value=f"{total_matches} / +{total_exp}", inline=True)
+        embed.add_field(name="Universal Bio", value=f"`{UNIVERSAL_BIO}`", inline=True)
+        if preview_lines:
+            embed.add_field(name="Your Accounts", value="\n".join(preview_lines)[:1024], inline=False)
+        return embed
+
+
+def register_commands(bot: AvniDiscordBot) -> None:
+    @bot.tree.command(name="create", description="Create 1 to 5 Clash Squads (4–20 private accounts saved to your memory)")
+    @app_commands.describe(
+        squads="Number of 4-bot Clash Squads (1 to 5)",
+        region="Server region (BD or IND)",
+        clan_id="Optional numeric Guild/Clan ID to auto-join",
+        auto_start="Automatically start your bots after creation",
+    )
+    @app_commands.choices(
+        squads=[
+            app_commands.Choice(name="1 Squad (4 accounts)", value=1),
+            app_commands.Choice(name="2 Squads (8 accounts)", value=2),
+            app_commands.Choice(name="3 Squads (12 accounts)", value=3),
+            app_commands.Choice(name="4 Squads (16 accounts)", value=4),
+            app_commands.Choice(name="5 Squads (20 accounts)", value=5),
+        ],
+        region=[
+            app_commands.Choice(name="Bangladesh (BD)", value="BD"),
+            app_commands.Choice(name="India (IND)", value="IND"),
+        ],
+    )
+    async def create_cmd(
+        interaction: discord.Interaction,
+        squads: app_commands.Choice[int],
+        region: Optional[app_commands.Choice[str]] = None,
+        clan_id: Optional[str] = None,
+        auto_start: bool = True,
+    ) -> None:
+        uid = interaction.user.id
+        if uid in bot.controller.user_creating:
+            await interaction.response.send_message("Your account creation job is already running.", ephemeral=True)
+            return
+        if clan_id and not clan_id.strip().isdigit():
+            await interaction.response.send_message("`clan_id` must contain numbers only.", ephemeral=True)
+            return
+
+        reg_val = region.value if region else str(bot.config.get("default_region", "BD"))
+        clean_clan = clan_id.strip() if clan_id and clan_id.strip() != "0" else None
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        res = await bot.controller.create_accounts_for_user(uid, squads.value, reg_val, clean_clan)
+        if not res.get("ok"):
+            await interaction.followup.send(f"Creation failed: {res.get('error')}", ephemeral=True)
+            return
+
+        accs = res["accounts"]
+        launched = 0
+        if auto_start:
+            launched = await bot.controller.start_user_accounts(uid, accs)
+
+        embed = discord.Embed(title="Your Private Accounts Created", color=discord.Color.green())
+        embed.add_field(name="Region", value=res["region"], inline=True)
+        embed.add_field(name="Created", value=f"{len(accs)} accounts ({squads.value} squad(s))", inline=True)
+        embed.add_field(name="Time Taken", value=f"{res['elapsed']:.1f}s", inline=True)
+        embed.add_field(name="Universal Bio", value=f"`{UNIVERSAL_BIO}`", inline=False)
+        if clean_clan:
+            embed.add_field(name="Guild Joined", value=f"{res['joined']}/{len(accs)} (`{clean_clan}`)", inline=True)
+        embed.add_field(name="Your Memory Total", value=f"{res['total_saved']} (+{res['added']} new)", inline=True)
+        if auto_start:
+            embed.add_field(name="Your Workers Launched", value=str(launched), inline=True)
+
+        lines = [f"• `{a['uid']}` — {a.get('name', '?')}" for a in accs[:15]]
+        if len(accs) > 15:
+            lines.append(f"... and {len(accs) - 15} more")
+        embed.add_field(name="Your Created IDs", value="\n".join(lines)[:1024], inline=False)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @bot.tree.command(name="start", description="Load your saved memory and start only your squad bots")
+    async def start_cmd(interaction: discord.Interaction) -> None:
+        uid = interaction.user.id
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        saved = await asyncio.to_thread(bot.controller.refresh_user_memory, uid)
+        if not saved:
+            await interaction.followup.send("You have no saved accounts in memory yet. Use `/create` first.", ephemeral=True)
+            return
+        launched = await bot.controller.start_user_accounts(uid, saved)
+        squads = (launched + 3) // 4
+        embed = discord.Embed(
+            title="Your Squads Launched",
+            description=f"Started **{launched}** of your bot(s) across **{squads}** Clash Squad(s).",
+            color=discord.Color.green(),
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @bot.tree.command(name="stop", description="Stop only your running squad bot workers")
+    async def stop_cmd(interaction: discord.Interaction) -> None:
+        uid = interaction.user.id
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        cancelled = await bot.controller.stop_user_workers(uid)
+        await interaction.followup.send(
+            f"Stopped your bot workers ({cancelled} task(s) cancelled). Your accounts remain saved in memory.",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="status", description="Show live status and memory stats for only your own bots")
+    async def status_cmd(interaction: discord.Interaction) -> None:
+        await interaction.response.send_message(
+            embed=bot.build_user_status_embed(interaction.user.id),
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="accounts", description="View all accounts stored in your private memory")
+    async def accounts_cmd(interaction: discord.Interaction) -> None:
+        saved = await asyncio.to_thread(bot.controller.refresh_user_memory, interaction.user.id)
+        if not saved:
+            await interaction.response.send_message("Your memory is empty. Use `/create` first.", ephemeral=True)
+            return
+        bd = sum(1 for a in saved if str(a.get("region", "")).upper() == "BD")
+        ind = sum(1 for a in saved if str(a.get("region", "")).upper() in ("IND", "IN"))
+        total_matches = sum(int(a.get("total_matches", 0)) for a in saved)
+        total_exp = sum(int(a.get("total_exp_gained", 0)) for a in saved)
+
+        embed = discord.Embed(title="Your Private Account Memory", color=discord.Color.blurple())
+        embed.add_field(name="Total Saved", value=str(len(saved)), inline=True)
+        embed.add_field(name="Squads", value=str((len(saved) + 3) // 4), inline=True)
+        embed.add_field(name="Regions", value=f"BD: {bd} | IND: {ind}", inline=True)
+        embed.add_field(name="Lifetime Matches / EXP", value=f"{total_matches} / +{total_exp}", inline=True)
+        embed.add_field(name="Universal Bio", value=f"`{UNIVERSAL_BIO}`", inline=True)
+
+        preview = [
+            f"• `{a.get('uid')}` — {a.get('name', '?')} ({a.get('region', '?')}) | M:{a.get('total_matches', 0)} | +EXP:{a.get('total_exp_gained', 0)}"
+            for a in saved[-15:]
+        ]
+        if len(saved) > 15:
+            preview.insert(0, f"... showing latest 15 of {len(saved)} accounts:")
+        embed.add_field(name="Stored Accounts", value="\n".join(preview)[:1024], inline=False)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @bot.tree.command(name="delete", description="Delete one, multiple, or ALL accounts from your private memory")
+    @app_commands.describe(
+        target="UID(s) separated by commas/spaces, or type ALL to delete all of your accounts"
+    )
+    async def delete_cmd(interaction: discord.Interaction, target: str) -> None:
+        user_id = interaction.user.id
+        cleaned = target.strip()
+        if not cleaned:
+            await interaction.response.send_message(
+                "Provide a UID (or comma-separated UIDs), or `ALL` to delete all your accounts.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        saved = await asyncio.to_thread(bot.controller.refresh_user_memory, user_id)
+        if not saved:
+            await interaction.followup.send("You have no saved accounts to delete.", ephemeral=True)
+            return
+
+        owned_uids = {str(a["uid"]) for a in saved}
+        if cleaned.upper() == "ALL":
+            await bot.controller.stop_specific_user_workers(user_id, owned_uids)
+            deleted, remaining = await asyncio.to_thread(delete_user_accounts, user_id, None)
+            bot.controller.refresh_user_memory(user_id)
+            await interaction.followup.send(
+                f"Deleted all **{deleted}** account(s) from your private memory. Remaining: **{remaining}**.",
+                ephemeral=True,
+            )
+            return
+
+        requested = {tok for tok in re.split(r"[\s,]+", cleaned) if tok}
+        matched = requested & owned_uids
+        not_found = requested - owned_uids
+
+        if not matched:
+            await interaction.followup.send(
+                "None of those UIDs exist in your private memory. (You can only delete your own accounts.)",
+                ephemeral=True,
+            )
+            return
+
+        await bot.controller.stop_specific_user_workers(user_id, matched)
+        deleted, remaining = await asyncio.to_thread(delete_user_accounts, user_id, matched)
+        bot.controller.refresh_user_memory(user_id)
+        msg = f"Deleted **{deleted}** account(s): {', '.join(f'`{u}`' for u in sorted(matched))}. Remaining in memory: **{remaining}**."
+        if not_found:
+            msg += f"\nNot found in your accounts: {', '.join(f'`{u}`' for u in sorted(not_found))}."
+        await interaction.followup.send(msg, ephemeral=True)
+
+    @bot.tree.command(name="setlogchannel", description="(Admin) Set the Discord channel for live engine logs")
+    @app_commands.describe(channel="Channel for live logs (defaults to current channel)")
+    async def setlogchannel_cmd(
+        interaction: discord.Interaction,
+        channel: Optional[discord.TextChannel] = None,
+    ) -> None:
+        if not bot.is_admin(interaction):
+            await interaction.response.send_message(
+                "Only server Administrators (or `allowed_user_ids` in `config.json`) can set the log channel.",
+                ephemeral=True,
+            )
+            return
+        target = channel or interaction.channel
+        if not target:
+            await interaction.response.send_message("Could not resolve a target channel.", ephemeral=True)
+            return
+        bot.config["log_channel_id"] = target.id
+        save_config(bot.config)
+        await interaction.response.send_message(f"Live log channel set to <#{target.id}> (`{target.id}`).", ephemeral=True)
+
+
+def run() -> None:
+    cfg = load_config()
+    token = str(cfg.get("discord_token", "")).strip()
+    if not token or token == "YOUR_DISCORD_BOT_TOKEN":
+        print(
+            "[ERROR] Discord bot token is not set.\n"
+            f"Please set 'discord_token' in {CONFIG_PATH} or set the DISCORD_TOKEN environment variable."
+        )
+        raise SystemExit(1)
+
+    bot = AvniDiscordBot(cfg)
+    register_commands(bot)
+    bot.run(token)
+
+
+if __name__ == "__main__":
+    run()

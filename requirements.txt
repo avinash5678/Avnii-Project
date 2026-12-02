@@ -1,0 +1,9 @@
+httpx
+google-play-scraper
+pycryptodome
+protobuf-decoder
+protobuf
+requests
+aiohttp
+flask
+discord.py>=2.3.0

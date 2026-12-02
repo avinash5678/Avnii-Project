@@ -1,0 +1,7 @@
+{
+  "discord_token": "YOUR_DISCORD_BOT_TOKEN",
+  "allowed_user_ids": [],
+  "log_channel_id": 0,
+  "guild_id": 0,
+  "default_region": "BD"
+}
