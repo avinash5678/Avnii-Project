@@ -394,6 +394,7 @@ class EngineController:
         tasks_to_await: List[asyncio.Task] = []
         for uid, task in workers.items():
             self.state.account_workers.pop(uid, None)
+            self.state.accounts.pop(uid, None)
             if not task.done():
                 task.cancel()
                 cancelled += 1
@@ -458,6 +459,79 @@ class EngineController:
         squad_count = len({s for *_, s in valid})
         self.bot.enqueue_log("BOOT", f"User {user_id} launched {len(user_map)} bot(s) across {squad_count} Squad(s)")
         return len(user_map)
+
+    def _join_clan_batch(
+        self,
+        user_id: int,
+        accounts: List[Dict[str, Any]],
+        clan_id: str,
+        default_region: str,
+    ) -> Tuple[int, Set[str], List[str]]:
+        if not accounts:
+            return 0, set(), []
+        eng = self.engine
+        joined = 0
+        failed_uids: Set[str] = set()
+        errors: List[str] = []
+        with ThreadPoolExecutor(max_workers=min(5, len(accounts))) as pool:
+            fut_map = {
+                pool.submit(
+                    eng.llIIIlIIlIllII,
+                    str(a["uid"]),
+                    str(a["password"]),
+                    clan_id,
+                    str(a.get("region") or default_region).upper(),
+                ): a
+                for a in accounts
+            }
+            for fut in as_completed(fut_map):
+                acc = fut_map[fut]
+                uid_str = str(acc["uid"])
+                try:
+                    ok, info = fut.result()
+                except Exception as exc:
+                    ok, info = False, str(exc)
+                if ok:
+                    joined += 1
+                    acc["clan_id"] = str(clan_id)
+                else:
+                    failed_uids.add(uid_str)
+                    msg = f"Guild join failed for {uid_str}: {info}"
+                    self.bot.enqueue_log("WARN", msg)
+                    if len(errors) < 5:
+                        errors.append(msg)
+        return joined, failed_uids, errors
+
+    def _join_clan_sync(
+        self,
+        user_id: int,
+        accounts: List[Dict[str, Any]],
+        clan_id: str,
+    ) -> Dict[str, Any]:
+        default_reg = str(self.bot.config.get("default_region", "BD"))
+        self.bot.enqueue_log("GUILD", f"[User {user_id}] Joining {len(accounts)} account(s) to clan {clan_id}...")
+        target_copies = [dict(a) for a in accounts]
+        joined, failed_uids, errors = self._join_clan_batch(user_id, target_copies, clan_id, default_reg)
+        succeeded = [a for a in target_copies if str(a["uid"]) not in failed_uids]
+        if succeeded:
+            save_user_accounts(user_id, succeeded)
+            self.refresh_user_memory(user_id)
+        return {
+            "ok": True,
+            "joined": joined,
+            "total": len(target_copies),
+            "clan_id": str(clan_id),
+            "failed_uids": sorted(failed_uids),
+            "errors": errors,
+        }
+
+    async def join_clan_for_user(
+        self,
+        user_id: int,
+        account_dicts: List[Dict[str, Any]],
+        clan_id: str,
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._join_clan_sync, user_id, account_dicts, clan_id)
 
     def _create_accounts_sync(
         self,
@@ -629,24 +703,10 @@ class EngineController:
         if clan_id:
             notify(f"Created {len(accounts)} account(s). Auto-joining guild `{clan_id}`...")
             self.bot.enqueue_log("GUILD", f"[User {user_id}] Auto-joining {len(accounts)} accounts to guild {clan_id}...")
-            with ThreadPoolExecutor(max_workers=min(5, len(accounts))) as pool:
-                fut_map = {
-                    pool.submit(eng.llIIIlIIlIllII, a["uid"], a["password"], clan_id, region): a
-                    for a in accounts
-                }
-                for fut in as_completed(fut_map):
-                    acc = fut_map[fut]
-                    try:
-                        ok, info = fut.result()
-                    except Exception as exc:
-                        ok, info = False, str(exc)
-                    if ok:
-                        joined += 1
-                    else:
-                        failed_uids.add(str(acc["uid"]))
-                        self.bot.enqueue_log("WARN", f"Guild join failed for {acc['uid']}: {info}")
+            joined, failed_uids, _ = self._join_clan_batch(user_id, accounts, clan_id, region)
             for acc in accounts:
-                acc["clan_id"] = str(clan_id) if str(acc["uid"]) not in failed_uids else ""
+                if str(acc["uid"]) in failed_uids:
+                    acc["clan_id"] = ""
 
         added, total_saved = save_user_accounts(user_id, accounts)
         self.refresh_user_memory(user_id)
@@ -769,7 +829,7 @@ class AvniDiscordBot(discord.Client):
                     description=(
                         "Every user can create, store in memory, manage, and delete their own private accounts.\n"
                         f"Universal bio: `{UNIVERSAL_BIO}`\n"
-                        "Commands: `/create`, `/start`, `/status`, `/stop`, `/accounts`, `/delete`"
+                        "Commands: `/create`, `/joinclan`, `/clashsquad`, `/start`, `/status`, `/stop`, `/accounts`, `/delete`"
                     ),
                     color=discord.Color.teal(),
                 )
@@ -903,7 +963,31 @@ class AvniDiscordBot(discord.Client):
         return embed
 
 
+def _parse_clan_id(clan_id: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Return (clean_clan_id, error_message). Valid numeric IDs exclude '0'."""
+    if clan_id is None:
+        return None, None
+    cleaned = clan_id.strip()
+    if not cleaned:
+        return None, None
+    if not cleaned.isdigit() or cleaned == "0":
+        return None, "`clan_id` must be a valid non-zero numeric Guild/Clan ID."
+    return cleaned, None
+
+
 def register_commands(bot: AvniDiscordBot) -> None:
+    squad_choices = [
+        app_commands.Choice(name="1 Squad (4 accounts)", value=1),
+        app_commands.Choice(name="2 Squads (8 accounts)", value=2),
+        app_commands.Choice(name="3 Squads (12 accounts)", value=3),
+        app_commands.Choice(name="4 Squads (16 accounts)", value=4),
+        app_commands.Choice(name="5 Squads (20 accounts)", value=5),
+    ]
+    region_choices = [
+        app_commands.Choice(name="Bangladesh (BD)", value="BD"),
+        app_commands.Choice(name="India (IND)", value="IND"),
+    ]
+
     @bot.tree.command(name="create", description="Create 1 to 5 Clash Squads (4–20 private accounts saved to your memory)")
     @app_commands.describe(
         squads="Number of 4-bot Clash Squads (1 to 5)",
@@ -911,19 +995,7 @@ def register_commands(bot: AvniDiscordBot) -> None:
         clan_id="Optional numeric Guild/Clan ID to auto-join",
         auto_start="Automatically start your bots after creation",
     )
-    @app_commands.choices(
-        squads=[
-            app_commands.Choice(name="1 Squad (4 accounts)", value=1),
-            app_commands.Choice(name="2 Squads (8 accounts)", value=2),
-            app_commands.Choice(name="3 Squads (12 accounts)", value=3),
-            app_commands.Choice(name="4 Squads (16 accounts)", value=4),
-            app_commands.Choice(name="5 Squads (20 accounts)", value=5),
-        ],
-        region=[
-            app_commands.Choice(name="Bangladesh (BD)", value="BD"),
-            app_commands.Choice(name="India (IND)", value="IND"),
-        ],
-    )
+    @app_commands.choices(squads=squad_choices, region=region_choices)
     async def create_cmd(
         interaction: discord.Interaction,
         squads: app_commands.Choice[int],
@@ -935,12 +1007,12 @@ def register_commands(bot: AvniDiscordBot) -> None:
         if uid in bot.controller.user_creating:
             await interaction.response.send_message("Your account creation job is already running.", ephemeral=True)
             return
-        if clan_id and not clan_id.strip().isdigit():
-            await interaction.response.send_message("`clan_id` must contain numbers only.", ephemeral=True)
+        clean_clan, clan_err = _parse_clan_id(clan_id)
+        if clan_err:
+            await interaction.response.send_message(clan_err, ephemeral=True)
             return
 
         reg_val = region.value if region else str(bot.config.get("default_region", "BD"))
-        clean_clan = clan_id.strip() if clan_id and clan_id.strip() != "0" else None
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         last_edit = 0.0
@@ -1022,6 +1094,166 @@ def register_commands(bot: AvniDiscordBot) -> None:
             await interaction.edit_original_response(content=None, embed=embed)
         except BaseException as exc:
             await interaction.edit_original_response(content=f"Start error: {exc}", embed=None)
+
+    @bot.tree.command(name="joinclan", description="Make your saved accounts join a Guild/Clan ID")
+    @app_commands.describe(
+        clan_id="Numeric Guild/Clan ID to join",
+        target="Optional UID(s) separated by commas/spaces (defaults to ALL saved accounts)",
+    )
+    async def joinclan_cmd(
+        interaction: discord.Interaction,
+        clan_id: str,
+        target: Optional[str] = None,
+    ) -> None:
+        uid = interaction.user.id
+        clean_clan, clan_err = _parse_clan_id(clan_id)
+        if clan_err or not clean_clan:
+            await interaction.response.send_message(
+                clan_err or "Provide a valid numeric `clan_id`.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            saved = await asyncio.to_thread(bot.controller.refresh_user_memory, uid)
+            if not saved:
+                await interaction.edit_original_response(
+                    content="You have no saved accounts in memory yet. Use `/create` first."
+                )
+                return
+
+            selected = saved
+            missing_uids: List[str] = []
+            if target and target.strip() and target.strip().upper() != "ALL":
+                requested = [tok for tok in re.split(r"[\s,]+", target.strip()) if tok]
+                req_set = set(requested)
+                selected = [a for a in saved if str(a.get("uid")) in req_set]
+                owned_set = {str(a.get("uid")) for a in saved}
+                missing_uids = sorted(req_set - owned_set)
+                if not selected:
+                    await interaction.edit_original_response(
+                        content="None of those UIDs exist in your private memory."
+                    )
+                    return
+
+            await interaction.edit_original_response(
+                content=f"Joining **{len(selected)}** account(s) to clan `{clean_clan}`..."
+            )
+            res = await bot.controller.join_clan_for_user(uid, selected, clean_clan)
+            joined = res["joined"]
+            total = res["total"]
+            color = discord.Color.green() if joined == total else (
+                discord.Color.orange() if joined > 0 else discord.Color.red()
+            )
+            embed = discord.Embed(title="Clan Join Result", color=color)
+            embed.add_field(name="Clan ID", value=f"`{clean_clan}`", inline=True)
+            embed.add_field(name="Joined", value=f"{joined}/{total}", inline=True)
+            if missing_uids:
+                embed.add_field(
+                    name="Skipped (Not Yours)",
+                    value=", ".join(f"`{u}`" for u in missing_uids[:10])[:1024],
+                    inline=False,
+                )
+            if res["failed_uids"]:
+                fail_text = ", ".join(f"`{u}`" for u in res["failed_uids"][:10])
+                if len(res["failed_uids"]) > 10:
+                    fail_text += f" ... (+{len(res['failed_uids']) - 10} more)"
+                embed.add_field(name="Failed UIDs", value=fail_text[:1024], inline=False)
+            if res["errors"]:
+                embed.add_field(name="Details", value="\n".join(res["errors"])[:1024], inline=False)
+            if joined > 0:
+                embed.set_footer(text="Saved to memory. Run /clashsquad or /start if bots need restarting with this clan.")
+            await interaction.edit_original_response(content=None, embed=embed)
+        except BaseException as exc:
+            await interaction.edit_original_response(content=f"Join clan error: {exc}", embed=None)
+
+    @bot.tree.command(name="clashsquad", description="Launch your saved accounts to play Clash Squad matches")
+    @app_commands.describe(
+        squads="Number of 4-bot Clash Squads to play (defaults to all saved accounts)",
+        region="Optional filter: play only BD or IND accounts",
+        clan_id="Optional numeric Guild/Clan ID to join before starting Clash Squad",
+    )
+    @app_commands.choices(squads=squad_choices, region=region_choices)
+    async def clashsquad_cmd(
+        interaction: discord.Interaction,
+        squads: Optional[app_commands.Choice[int]] = None,
+        region: Optional[app_commands.Choice[str]] = None,
+        clan_id: Optional[str] = None,
+    ) -> None:
+        uid = interaction.user.id
+        clean_clan, clan_err = _parse_clan_id(clan_id)
+        if clan_err:
+            await interaction.response.send_message(clan_err, ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            saved = await asyncio.to_thread(bot.controller.refresh_user_memory, uid)
+            if not saved:
+                await interaction.edit_original_response(
+                    content="You have no saved accounts in memory yet. Use `/create` first."
+                )
+                return
+
+            selected = list(saved)
+            if region:
+                reg_target = region.value.upper()
+                selected = [
+                    a for a in selected
+                    if str(a.get("region", "")).upper() in (
+                        ("IND", "IN") if reg_target == "IND" else (reg_target,)
+                    )
+                ]
+                if not selected:
+                    await interaction.edit_original_response(
+                        content=f"You have no saved accounts for region `{reg_target}`."
+                    )
+                    return
+
+            if squads:
+                selected = selected[: squads.value * 4]
+
+            join_res: Optional[Dict[str, Any]] = None
+            if clean_clan:
+                await interaction.edit_original_response(
+                    content=f"Joining {len(selected)} account(s) to clan `{clean_clan}` before Clash Squad..."
+                )
+                join_res = await bot.controller.join_clan_for_user(uid, selected, clean_clan)
+                selected = [
+                    a for a in await asyncio.to_thread(bot.controller.refresh_user_memory, uid)
+                    if str(a.get("uid")) in {str(x.get("uid")) for x in selected}
+                ] or selected
+
+            await interaction.edit_original_response(
+                content=f"Launching **{len(selected)}** bot(s) into Clash Squad..."
+            )
+            launched = await bot.controller.start_user_accounts(uid, selected)
+            squad_count = (launched + 3) // 4
+            clans = sorted({str(a.get("clan_id", "")).strip() for a in selected if str(a.get("clan_id", "")).strip()})
+
+            embed = discord.Embed(
+                title="Clash Squad Launched",
+                description=(
+                    f"Started **{launched}** bot(s) across **{squad_count}** Clash Squad(s).\n"
+                    "Bots are logging in, forming 4-player teams, and queueing Clash Squad matches."
+                ),
+                color=discord.Color.green(),
+            )
+            embed.add_field(name="Mode", value="Clash Squad", inline=True)
+            embed.add_field(name="Region Filter", value=region.value if region else "All Saved", inline=True)
+            if join_res is not None:
+                embed.add_field(
+                    name="Clan Joined",
+                    value=f"{join_res['joined']}/{join_res['total']} (`{clean_clan}`)",
+                    inline=True,
+                )
+            elif clans:
+                embed.add_field(name="Active Clan(s)", value=", ".join(f"`{c}`" for c in clans[:5]), inline=True)
+            embed.set_footer(text="Use /status to watch live match & EXP progress, or /stop to stop.")
+            await interaction.edit_original_response(content=None, embed=embed)
+        except BaseException as exc:
+            await interaction.edit_original_response(content=f"Clash Squad error: {exc}", embed=None)
 
     @bot.tree.command(name="stop", description="Stop only your running squad bot workers")
     async def stop_cmd(interaction: discord.Interaction) -> None:
