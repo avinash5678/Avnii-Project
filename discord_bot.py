@@ -41,8 +41,34 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 _STORAGE_LOCK = threading.Lock()
 
 
+BENGALI_RE = re.compile(r"[\u0980-\u09FF]+")
+_BENGALI_TRANSLATIONS = (
+    ("রিট্রাই ২০ সেকেন্ড পর", "retry in 20s"),
+    ("গেমে প্রবেশ:", "Match entry:"),
+    ("জন সবাই সঠিকভাবে ম্যাচের মধ্যে গিয়েছে!", "players entered match!"),
+    ("জন ম্যাচে গিয়েছে | যেতে পারেনি (অনলাইন):", "players entered match | idle:"),
+    ("→ ম্যাচ শেষে পরবর্তী ম্যাচে গ্রুপে ডেকে নেওয়া হবে!", "-> will regroup after match"),
+    ("ম্যাচ সম্পূর্ণ! অল", "Match complete! All"),
+    ("বটস লবিতে ফিরেছে...", "bots returned to lobby."),
+)
+
+
 def _strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", str(text)).strip()
+
+
+def _sanitize_discord_log(text: str) -> str:
+    """Strip ANSI codes and translate/remove Bengali text before sending to Discord."""
+    clean = _strip_ansi(text)
+    if not clean:
+        return ""
+    for bn, en in _BENGALI_TRANSLATIONS:
+        if bn in clean:
+            clean = clean.replace(bn, en)
+    clean = BENGALI_RE.sub("", clean)
+    clean = re.sub(r"\(\s*\)", "", clean)
+    clean = re.sub(r"[ \t]{2,}", " ", clean).strip()
+    return clean
 
 
 async def _await_sock_fd(loop: Any, sock: Any, is_write: bool, op: Callable[[], Any]) -> Any:
@@ -462,7 +488,7 @@ class EngineController:
 
         def wrapped_log(msg: Any, level: str = "info") -> None:
             orig_log(msg, level=level)
-            clean = _strip_ansi(msg)
+            clean = _sanitize_discord_log(msg)
             if not clean:
                 return
             self._record_user_event(clean, str(level).upper())
@@ -1177,8 +1203,11 @@ class AvniDiscordBot(discord.Client):
         return False
 
     def enqueue_log(self, level: str, message: str) -> None:
+        clean_msg = _sanitize_discord_log(message)
+        if not clean_msg:
+            return
         ts = time.strftime("%H:%M:%S")
-        line = f"[{ts}] [{level}] {message}"
+        line = f"[{ts}] [{level}] {clean_msg}"
         if self.log_queue.full():
             try:
                 self.log_queue.get_nowait()
@@ -1223,7 +1252,6 @@ class AvniDiscordBot(discord.Client):
                     title="Avnii Project Bot Online",
                     description=(
                         "Every user can create, store in memory, manage, and delete their own private accounts.\n"
-                        f"Universal bio: `{UNIVERSAL_BIO}`\n"
                         "Commands: `/create`, `/joinclan`, `/clashsquad`, `/start`, `/status`, `/stop`, `/accounts`, `/delete`"
                     ),
                     color=discord.Color.teal(),
@@ -1355,7 +1383,6 @@ class AvniDiscordBot(discord.Client):
         embed.add_field(name="Your Workers", value=f"{len(active_workers)} active ({online} online, {in_match} in match)", inline=True)
         embed.add_field(name="Saved in Memory", value=f"{len(saved)} account(s)", inline=True)
         embed.add_field(name="Lifetime Matches / EXP", value=f"{total_matches} / +{total_exp}", inline=True)
-        embed.add_field(name="Universal Bio", value=f"`{UNIVERSAL_BIO}`", inline=True)
         if preview_lines:
             embed.add_field(name="Your Accounts", value="\n".join(preview_lines)[:1024], inline=False)
         if running:
@@ -1473,7 +1500,6 @@ def register_commands(bot: AvniDiscordBot) -> None:
             embed.add_field(name="Region", value=res["region"], inline=True)
             embed.add_field(name="Created", value=f"{len(accs)} accounts ({squads.value} squad(s))", inline=True)
             embed.add_field(name="Time Taken", value=f"{res['elapsed']:.1f}s", inline=True)
-            embed.add_field(name="Universal Bio", value=f"`{UNIVERSAL_BIO}`", inline=False)
             if clean_clan:
                 embed.add_field(name="Guild Joined", value=f"{res['joined']}/{len(accs)} (`{clean_clan}`)", inline=True)
                 if res.get("join_errors"):
@@ -1705,7 +1731,6 @@ def register_commands(bot: AvniDiscordBot) -> None:
         embed.add_field(name="Squads", value=str((len(saved) + 3) // 4), inline=True)
         embed.add_field(name="Regions", value=f"BD: {bd} | IND: {ind}", inline=True)
         embed.add_field(name="Lifetime Matches / EXP", value=f"{total_matches} / +{total_exp}", inline=True)
-        embed.add_field(name="Universal Bio", value=f"`{UNIVERSAL_BIO}`", inline=True)
 
         preview = [
             f"• `{_game_uid(a)}` — {a.get('name', '?')} ({a.get('region', '?')}) | M:{a.get('total_matches', 0)} | +EXP:{a.get('total_exp_gained', 0)}"
