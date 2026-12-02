@@ -95,6 +95,17 @@ def _ensure_udp_loop_methods() -> None:
         base.sock_recvfrom = sock_recvfrom
 
 
+def _running_bot_loop(bot: Any) -> Optional[asyncio.AbstractEventLoop]:
+    """Return bot's running asyncio loop, or None when uninitialized."""
+    try:
+        loop = getattr(bot, "loop", None)
+        if isinstance(loop, asyncio.AbstractEventLoop) and loop.is_running():
+            return loop
+    except AttributeError:
+        pass
+    return None
+
+
 def _load_env_file() -> None:
     if not ENV_PATH.exists():
         return
@@ -345,6 +356,9 @@ class EngineController:
         self.user_run_id: Dict[int, str] = {}
         self.user_creating: Set[int] = set()
         self.user_memory: Dict[int, Dict[str, Dict[str, Any]]] = {}
+        self.user_events: Dict[int, List[str]] = {}
+        self.user_udp_issue: Dict[int, str] = {}
+        self._id_to_user: Dict[str, int] = {}
         self.last_match_report: int = 0
         self.last_exp_report: int = 0
 
@@ -400,6 +414,7 @@ class EngineController:
                 copy_live["_run_id"] = run_id
                 if game_id:
                     copy_live["_game_id"] = game_id
+                    self._id_to_user[game_id] = user_id
                 stats_by_uid[uid] = copy_live
         if stats_by_uid:
             update_user_account_stats(user_id, stats_by_uid)
@@ -440,12 +455,56 @@ class EngineController:
             clean = _strip_ansi(msg)
             if not clean:
                 return
-            loop = self.bot.loop
-            if loop and loop.is_running():
+            self._record_user_event(clean, str(level).upper())
+            loop = _running_bot_loop(self.bot)
+            if loop is not None:
                 loop.call_soon_threadsafe(self.bot.enqueue_log, str(level).upper(), clean)
 
         state.log = wrapped_log
         self._log_hooked = True
+
+    def _register_user_ids(self, user_id: int, account_dicts: List[Dict[str, Any]]) -> None:
+        for acc in account_dicts:
+            for key in (acc.get("uid"), acc.get("account_id")):
+                val = str(key or "").strip()
+                if val:
+                    self._id_to_user[val] = user_id
+
+    def _record_user_event(self, clean: str, level: str) -> None:
+        if "[MOVE]" in clean or "TEAM Code:" in clean:
+            return
+        keywords = (
+            "Match Found",
+            "CS Match #",
+            "UDP session",
+            "JOIN_MATCH_FINISHED",
+            "Match finished",
+            "FAIL",
+            "No response",
+            "MATCH-TIMEOUT",
+            "MATCH-DONE",
+            "start sent",
+            "creating CS Squad",
+            "disconnected",
+            "blocked",
+        )
+        if level not in ("ERROR", "FAIL", "WARN", "WARNING") and not any(k in clean for k in keywords):
+            return
+        matched_users: Set[int] = set()
+        for tok in re.findall(r"\b\d{6,15}\b", clean):
+            uid = self._id_to_user.get(tok)
+            if uid is not None:
+                matched_users.add(uid)
+        if not matched_users:
+            return
+        short_line = f"[{time.strftime('%H:%M:%S')}] {clean}"[:160]
+        for uid in matched_users:
+            buf = self.user_events.setdefault(uid, [])
+            buf.append(short_line)
+            if len(buf) > 8:
+                del buf[:-8]
+            if "No response" in clean or "sock_sendto" in clean or "FAIL ▸ CS" in clean:
+                self.user_udp_issue[uid] = clean[:180]
 
     def is_user_running(self, user_id: int) -> bool:
         workers = self.user_workers.get(user_id, {})
@@ -531,19 +590,33 @@ class EngineController:
         await self.stop_user_workers(user_id)
 
         squad_base = get_user_squad_base(user_id)
-        valid: List[tuple] = []
-        for idx, acc in enumerate(account_dicts):
+        by_region: Dict[str, List[Tuple[str, str, str, Any]]] = {}
+        for acc in account_dicts:
             uid = str(acc.get("uid", "")).strip()
             pwd = str(acc.get("password", "")).strip()
             if not uid or not pwd:
                 continue
             reg = str(acc.get("region", "")).strip() or str(self.bot.config.get("default_region", "BD"))
+            reg_key = "IND" if reg.upper() == "IN" else reg.upper()
             clan = acc.get("clan_id")
-            squad_id = eng.lIIlllll(uid, preferred_index=squad_base * 4 + idx)
-            valid.append((uid, pwd, reg, clan, squad_id))
+            by_region.setdefault(reg_key, []).append((uid, pwd, reg, clan))
+
+        valid: List[tuple] = []
+        squad_slot_offset = 0
+        for reg_accs in by_region.values():
+            for i in range(0, len(reg_accs), 4):
+                chunk = reg_accs[i : i + 4]
+                for slot, (uid, pwd, reg, clan) in enumerate(chunk):
+                    squad_id = eng.lIIlllll(uid, preferred_index=squad_base * 4 + squad_slot_offset * 4 + slot)
+                    valid.append((uid, pwd, reg, clan, squad_id))
+                squad_slot_offset += 1
 
         if not valid:
             return 0
+
+        self._register_user_ids(user_id, account_dicts)
+        self.user_events[user_id] = []
+        self.user_udp_issue.pop(user_id, None)
 
         user_map: Dict[str, asyncio.Task] = {}
         self.user_started_at[user_id] = time.time()
@@ -700,8 +773,8 @@ class EngineController:
         def notify(text: str) -> None:
             if not progress_cb:
                 return
-            loop = self.bot.loop
-            if loop and loop.is_running():
+            loop = _running_bot_loop(self.bot)
+            if loop is not None:
                 loop.call_soon_threadsafe(progress_cb, text)
 
         notify(f"Loading engine & version config for `{region}`...")
@@ -1097,9 +1170,11 @@ class AvniDiscordBot(discord.Client):
             disp_uid = _game_uid(acc)
             live, _ = self.controller._resolve_live_account(uid, acc) if (st and running) else (None, None)
             status = str(live.get("status") if live else acc.get("last_status", "SAVED"))
-            if running and status.upper() in ("ONLINE", "IN_MATCH", "SEARCHING"):
+            up = status.upper()
+            is_match = up.startswith("IN_MATCH")
+            if running and (up in ("ONLINE", "SEARCHING", "IN_MATCH") or is_match):
                 online += 1
-            if running and status.upper() == "IN_MATCH":
+            if running and is_match:
                 in_match += 1
             m_count = int(acc.get("total_matches", 0))
             e_count = int(acc.get("total_exp_gained", 0))
@@ -1124,6 +1199,25 @@ class AvniDiscordBot(discord.Client):
         embed.add_field(name="Universal Bio", value=f"`{UNIVERSAL_BIO}`", inline=True)
         if preview_lines:
             embed.add_field(name="Your Accounts", value="\n".join(preview_lines)[:1024], inline=False)
+        if running:
+            events = self.controller.user_events.get(user_id, [])
+            udp_issue = self.controller.user_udp_issue.get(user_id)
+            if udp_issue:
+                embed.add_field(
+                    name="UDP / Match Warning",
+                    value=(
+                        f"Last error: `{udp_issue}`\n"
+                        "Matchmaking uses TCP (`PROXY_URL` works), but matches use raw UDP (`SOCK_DGRAM`). "
+                        "Free cloud hosts like Render often drop outbound UDP — run `discord_bot.py` locally or on Termux if this repeats."
+                    )[:1024],
+                    inline=False,
+                )
+            elif events and in_match == 0:
+                embed.add_field(
+                    name="Live Match Activity",
+                    value="\n".join(events[-5:])[:1024],
+                    inline=False,
+                )
         return embed
 
 
