@@ -352,6 +352,7 @@ class EngineController:
         self._log_hooked = False
         self.watchdog_task: Optional[asyncio.Task] = None
         self.user_workers: Dict[int, Dict[str, asyncio.Task]] = {}
+        self.user_squads: Dict[int, Dict[int, List[tuple]]] = {}
         self.user_started_at: Dict[int, float] = {}
         self.user_run_id: Dict[int, str] = {}
         self.user_creating: Set[int] = set()
@@ -359,6 +360,9 @@ class EngineController:
         self.user_events: Dict[int, List[str]] = {}
         self.user_udp_issue: Dict[int, str] = {}
         self._id_to_user: Dict[str, int] = {}
+        self._uid_to_squad: Dict[str, Tuple[int, int]] = {}
+        self._squad_last_active: Dict[Tuple[int, int], float] = {}
+        self._squad_match_found_at: Dict[Tuple[int, int], float] = {}
         self.last_match_report: int = 0
         self.last_exp_report: int = 0
 
@@ -476,6 +480,19 @@ class EngineController:
                 if val:
                     self._id_to_user[val] = user_id
 
+    def _resolve_squad_key(self, clean: str, user_id: int) -> Optional[Tuple[int, int]]:
+        for tok in re.findall(r"\b\d{6,15}\b", clean):
+            sk = self._uid_to_squad.get(tok)
+            if sk and sk[0] == user_id:
+                return sk
+            if self._engine is not None:
+                mapped_auth = self.state.game_to_auth_id.get(tok)
+                if mapped_auth and mapped_auth in self._uid_to_squad:
+                    self._uid_to_squad[tok] = self._uid_to_squad[mapped_auth]
+                    if self._uid_to_squad[tok][0] == user_id:
+                        return self._uid_to_squad[tok]
+        return None
+
     def _record_user_event(self, clean: str, level: str) -> None:
         if "[MOVE]" in clean or "TEAM Code:" in clean:
             return
@@ -484,6 +501,7 @@ class EngineController:
             "CS Match #",
             "UDP session",
             "JOIN_MATCH_FINISHED",
+            "Playing CS",
             "Match finished",
             "FAIL",
             "No response",
@@ -503,6 +521,7 @@ class EngineController:
                 matched_users.add(uid)
         if not matched_users:
             return
+        now = time.time()
         short_line = f"[{time.strftime('%H:%M:%S')}] {clean}"[:160]
         for uid in matched_users:
             buf = self.user_events.setdefault(uid, [])
@@ -511,6 +530,13 @@ class EngineController:
                 del buf[:-8]
             if "No response" in clean or "sock_sendto" in clean or "FAIL ▸ CS" in clean:
                 self.user_udp_issue[uid] = clean[:180]
+            sk = self._resolve_squad_key(clean, uid)
+            if sk is not None:
+                if "Match Found" in clean:
+                    self._squad_match_found_at.setdefault(sk, now)
+                elif "UDP session" in clean or "JOIN_MATCH_FINISHED" in clean or "Playing CS" in clean:
+                    self._squad_match_found_at.pop(sk, None)
+                    self._squad_last_active[sk] = now
 
     def is_user_running(self, user_id: int) -> bool:
         workers = self.user_workers.get(user_id, {})
@@ -550,10 +576,17 @@ class EngineController:
                     cancelled += 1
                 to_await.append(task)
         if to_await:
-            await asyncio.gather(*to_await, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(*to_await, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
         if not workers:
             self.user_workers.pop(user_id, None)
+            self.user_squads.pop(user_id, None)
             self.user_started_at.pop(user_id, None)
+            for sk in [k for k in self._squad_last_active if k[0] == user_id]:
+                self._squad_last_active.pop(sk, None)
+                self._squad_match_found_at.pop(sk, None)
         if not self.is_any_running() and self.watchdog_task and not self.watchdog_task.done():
             self.watchdog_task.cancel()
             await asyncio.gather(self.watchdog_task, return_exceptions=True)
@@ -565,6 +598,10 @@ class EngineController:
             return 0
         self.sync_user_stats(user_id)
         workers = self.user_workers.pop(user_id, {})
+        self.user_squads.pop(user_id, None)
+        for sk in [k for k in self._squad_last_active if k[0] == user_id]:
+            self._squad_last_active.pop(sk, None)
+            self._squad_match_found_at.pop(sk, None)
         cancelled = 0
         tasks_to_await: List[asyncio.Task] = []
         for uid, task in workers.items():
@@ -574,7 +611,10 @@ class EngineController:
                 cancelled += 1
             tasks_to_await.append(task)
         if tasks_to_await:
-            await asyncio.gather(*tasks_to_await, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks_to_await, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
         self.user_started_at.pop(user_id, None)
 
         if not self.is_any_running() and self.watchdog_task and not self.watchdog_task.done():
@@ -625,7 +665,9 @@ class EngineController:
         self.user_udp_issue.pop(user_id, None)
 
         user_map: Dict[str, asyncio.Task] = {}
-        self.user_started_at[user_id] = time.time()
+        squad_groups: Dict[int, List[tuple]] = {}
+        now = time.time()
+        self.user_started_at[user_id] = now
         self.user_run_id[user_id] = str(time.time_ns())
         for uid, pwd, reg, clan, squad_id in valid:
             task = asyncio.create_task(
@@ -639,16 +681,126 @@ class EngineController:
             )
             user_map[uid] = task
             self.state.account_workers[uid] = task
+            squad_groups.setdefault(squad_id, []).append((uid, pwd, reg, clan, squad_id))
+            self._uid_to_squad[uid] = (user_id, squad_id)
             await asyncio.sleep(0.25)
 
+        for sq_id in squad_groups:
+            self._squad_last_active[(user_id, sq_id)] = time.time()
+            self._squad_match_found_at.pop((user_id, sq_id), None)
+        self.user_squads[user_id] = squad_groups
         self.user_workers[user_id] = user_map
-        # Do NOT launch main.py's standalone CLI watchdog (eng.IIIIlIlIIl):
-        # in multi-user Discord mode it triggers os.execv/os._exit after 90s
-        # without an active match and wipes every user's running workers.
+        # Run a Discord-safe per-squad watchdog instead of main.py's eng.IIIIlIlIIl()
+        # (which calls os.execv/os._exit and kills every user's workers).
+        if not self.watchdog_task or self.watchdog_task.done():
+            self.watchdog_task = asyncio.create_task(self._squad_watchdog_loop())
 
         squad_count = len({s for *_, s in valid})
         self.bot.enqueue_log("BOOT", f"User {user_id} launched {len(user_map)} bot(s) across {squad_count} Squad(s)")
         return len(user_map)
+
+    async def _restart_squad(self, user_id: int, squad_id: int, members: List[tuple], reason: str) -> None:
+        workers = self.user_workers.get(user_id)
+        if not workers or not members:
+            return
+        eng = self.engine
+        self.sync_user_stats(user_id)
+        to_await: List[asyncio.Task] = []
+        for uid, *_ in members:
+            task = workers.get(uid)
+            if task and not task.done():
+                task.cancel()
+                to_await.append(task)
+        if to_await:
+            try:
+                await asyncio.wait_for(asyncio.gather(*to_await, return_exceptions=True), timeout=4.0)
+            except asyncio.TimeoutError:
+                pass
+        for uid, *_ in members:
+            self._clear_engine_state(user_id, uid)
+
+        # Re-check user wasn't stopped while awaiting cancellation.
+        if user_id not in self.user_workers:
+            return
+
+        now = time.time()
+        self._squad_match_found_at.pop((user_id, squad_id), None)
+        self._squad_last_active[(user_id, squad_id)] = now
+        ev = f"[{time.strftime('%H:%M:%S')}] Requeued Squad-{squad_id} ({reason})"
+        buf = self.user_events.setdefault(user_id, [])
+        buf.append(ev)
+        if len(buf) > 8:
+            del buf[:-8]
+        self.bot.enqueue_log("WATCHDOG", f"User {user_id} requeued Squad-{squad_id}: {reason}")
+
+        for uid, pwd, reg, clan, sq_id in members:
+            if user_id not in self.user_workers:
+                return
+            task = asyncio.create_task(
+                eng.IIIllllIIllI(
+                    uid,
+                    pwd,
+                    region_override=reg,
+                    clan_override=clan,
+                    squad_id=sq_id,
+                )
+            )
+            self.user_workers[user_id][uid] = task
+            self.state.account_workers[uid] = task
+            self._uid_to_squad[uid] = (user_id, sq_id)
+            await asyncio.sleep(0.25)
+
+    async def _squad_watchdog_loop(self) -> None:
+        """Recover squads stuck in SEARCHING/false Match Found without restarting the process."""
+        try:
+            while self.is_any_running():
+                await asyncio.sleep(5.0)
+                if self._engine is None:
+                    continue
+                now = time.time()
+                saved_by_user = {
+                    u: {str(a.get("uid")): a for a in self.user_memory.get(u, {}).values()}
+                    for u in list(self.user_workers.keys())
+                }
+                for user_id, sq_map in list(self.user_squads.items()):
+                    workers = self.user_workers.get(user_id)
+                    if not workers:
+                        continue
+                    mem_map = saved_by_user.get(user_id, {})
+                    for squad_id, members in list(sq_map.items()):
+                        sk = (user_id, squad_id)
+                        in_match = False
+                        any_done = False
+                        for uid, *_ in members:
+                            w = workers.get(uid)
+                            if w is None or w.done():
+                                any_done = True
+                            live, _ = self._resolve_live_account(uid, mem_map.get(uid, {"uid": uid}))
+                            st_str = str((live or {}).get("status", "")).upper()
+                            if st_str.startswith("IN_MATCH"):
+                                in_match = True
+                                break
+                        if in_match:
+                            self._squad_last_active[sk] = now
+                            self._squad_match_found_at.pop(sk, None)
+                            continue
+
+                        found_at = self._squad_match_found_at.get(sk)
+                        last_active = self._squad_last_active.get(sk, now)
+                        reason = None
+                        if any_done:
+                            reason = "worker exited"
+                        elif found_at is not None and (now - found_at) >= 15.0:
+                            reason = "Match Found did not enter game within 15s"
+                        elif (now - last_active) >= 95.0:
+                            reason = "stalled in matchmaking >95s"
+
+                        if reason:
+                            await self._restart_squad(user_id, squad_id, members, reason)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.bot.enqueue_log("WARN", f"Squad watchdog error: {exc}")
 
     def _post_request_join_clan_sync(self, surl: str, headers: Dict[str, str], enc: bytes) -> Tuple[int, str]:
         eng = self.engine
