@@ -467,6 +467,7 @@ class EngineController:
                         ) from exc
                     self._engine = engine_mod
                     self._engine.IIIllllIlIIIl = UNIVERSAL_BIO
+                    self._configure_engine(self._engine)
                     async def _disabled_process_restart(*_args, **_kwargs) -> None:
                         self.bot.enqueue_log(
                             "WARN",
@@ -474,6 +475,24 @@ class EngineController:
                         )
                     self._engine.IIIIlIlIlllllIIl = _disabled_process_restart
                     self._hook_logs()
+        return self._engine
+
+    def _configure_engine(self, eng) -> None:
+        """Apply CS squad ready sync and active movement tuning without changing matchmaking."""
+        # Leader waits 5 + 1.5 + lIllIlIllllIlI + 2 = 21.5s (> members' 20s ready delay)
+        # so members enter ready loop before start_match on Match #1 and Cycle #2.
+        eng.lIllIlIllllIlI = 13.0
+        # Active movement parameters for main.lllIIlllIIllII so bots roam beyond spawn.
+        eng.IlIIIlIIIlIlI = 1.0
+        eng.lllIIIIlIIl = 24000
+        eng.lllIIlllIlllIIlI = 6000
+        eng.lIllllIllllI = (0.05, 0.25)
+        eng.lIlIIIllll = 0.9
+
+    async def _ensure_engine(self):
+        """Return the loaded main.py engine without blocking the asyncio loop."""
+        if self._engine is None:
+            return await asyncio.to_thread(lambda: self.engine)
         return self._engine
 
     @property
@@ -571,6 +590,29 @@ class EngineController:
     def is_any_running(self) -> bool:
         return any(self.is_user_running(uid) for uid in list(self.user_workers))
 
+    def _collect_engine_keys(self, user_id: int, auth_uid: str) -> List[str]:
+        st = self.state
+        acc = self.user_memory.get(user_id, {}).get(auth_uid)
+        game_id = str(acc.get("account_id") or "").strip() if acc else ""
+        if not game_id and hasattr(st, "auth_to_game_id"):
+            mapped = st.auth_to_game_id.get(auth_uid)
+            if mapped:
+                game_id = str(mapped).strip()
+        keys = [auth_uid]
+        if game_id and game_id != auth_uid:
+            keys.append(game_id)
+        return keys
+
+    def _set_paused_state(self, user_id: int, uids: List[str], paused: bool) -> None:
+        if self._engine is None or not hasattr(self.state, "paused"):
+            return
+        for uid in uids:
+            for key in self._collect_engine_keys(user_id, str(uid)):
+                if paused:
+                    self.state.paused.add(key)
+                else:
+                    self.state.paused.discard(key)
+
     def _clear_engine_state(self, user_id: int, auth_uid: str) -> None:
         st = self.state
         acc = self.user_memory.get(user_id, {}).get(auth_uid)
@@ -591,6 +633,7 @@ class EngineController:
             return 0
         self.sync_user_stats(user_id)
         workers = self.user_workers.get(user_id, {})
+        self._set_paused_state(user_id, list(target_uids), True)
         cancelled = 0
         to_await: List[asyncio.Task] = []
         for uid in list(target_uids):
@@ -615,7 +658,10 @@ class EngineController:
                 self._squad_match_found_at.pop(sk, None)
         if not self.is_any_running() and self.watchdog_task and not self.watchdog_task.done():
             self.watchdog_task.cancel()
-            await asyncio.gather(self.watchdog_task, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(self.watchdog_task, return_exceptions=True), timeout=3.0)
+            except asyncio.TimeoutError:
+                pass
             self.watchdog_task = None
         return cancelled
 
@@ -625,6 +671,7 @@ class EngineController:
         self.sync_user_stats(user_id)
         workers = self.user_workers.pop(user_id, {})
         self.user_squads.pop(user_id, None)
+        self._set_paused_state(user_id, list(workers.keys()), True)
         for sk in [k for k in self._squad_last_active if k[0] == user_id]:
             self._squad_last_active.pop(sk, None)
             self._squad_match_found_at.pop(sk, None)
@@ -645,7 +692,10 @@ class EngineController:
 
         if not self.is_any_running() and self.watchdog_task and not self.watchdog_task.done():
             self.watchdog_task.cancel()
-            await asyncio.gather(self.watchdog_task, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(self.watchdog_task, return_exceptions=True), timeout=3.0)
+            except asyncio.TimeoutError:
+                pass
             self.watchdog_task = None
         return cancelled
 
@@ -657,8 +707,9 @@ class EngineController:
 
     async def start_user_accounts(self, user_id: int, account_dicts: List[Dict[str, Any]]) -> int:
         _ensure_udp_loop_methods()
-        eng = self.engine
+        eng = await self._ensure_engine()
         eng.IIIllllIlIIIl = UNIVERSAL_BIO
+        self._configure_engine(eng)
         await self.stop_user_workers(user_id)
 
         squad_base = get_user_squad_base(user_id)
@@ -687,6 +738,7 @@ class EngineController:
             return 0
 
         self._register_user_ids(user_id, account_dicts)
+        self._set_paused_state(user_id, [uid for uid, *_ in valid], False)
         self.user_events[user_id] = []
         self.user_udp_issue.pop(user_id, None)
 
@@ -731,8 +783,10 @@ class EngineController:
             return
         eng = self.engine
         self.sync_user_stats(user_id)
+        member_uids = [uid for uid, *_ in members]
+        self._set_paused_state(user_id, member_uids, True)
         to_await: List[asyncio.Task] = []
-        for uid, *_ in members:
+        for uid in member_uids:
             task = workers.get(uid)
             if task and not task.done():
                 task.cancel()
@@ -742,8 +796,9 @@ class EngineController:
                 await asyncio.wait_for(asyncio.gather(*to_await, return_exceptions=True), timeout=4.0)
             except asyncio.TimeoutError:
                 pass
-        for uid, *_ in members:
+        for uid in member_uids:
             self._clear_engine_state(user_id, uid)
+        self._set_paused_state(user_id, member_uids, False)
 
         # Re-check user wasn't stopped while awaiting cancellation.
         if user_id not in self.user_workers:
@@ -813,13 +868,14 @@ class EngineController:
 
                         found_at = self._squad_match_found_at.get(sk)
                         last_active = self._squad_last_active.get(sk, now)
+                        queue_limit = max(120.0, 80.0 + len(workers) * 3.0)
                         reason = None
                         if any_done:
                             reason = "worker exited"
-                        elif found_at is not None and (now - found_at) >= 15.0:
-                            reason = "Match Found did not enter game within 15s"
-                        elif (now - last_active) >= 95.0:
-                            reason = "stalled in matchmaking >95s"
+                        elif found_at is not None and (now - found_at) >= 20.0:
+                            reason = "Match Found did not enter game within 20s"
+                        elif (now - last_active) >= queue_limit:
+                            reason = f"stalled in matchmaking >{int(queue_limit)}s"
 
                         if reason:
                             await self._restart_squad(user_id, squad_id, members, reason)
@@ -854,8 +910,14 @@ class EngineController:
         region: str,
     ) -> Tuple[bool, str, Optional[str]]:
         """Log in directly on the active loop and POST /RequestJoinClan."""
-        eng = self.engine
-        ld = await eng.IIlIlllIlIllll(str(uid), str(password), region)
+        eng = await self._ensure_engine()
+        try:
+            ld = await asyncio.wait_for(
+                eng.IIlIlllIlIllll(str(uid), str(password), region),
+                timeout=25.0,
+            )
+        except asyncio.TimeoutError:
+            return False, "login timed out (25s)", None
         if not isinstance(ld, dict) or not ld.get("token") or not ld.get("server_url"):
             return False, "login failed (check region or proxy)", None
 
@@ -868,7 +930,13 @@ class EngineController:
         pb = eng.llIIIlIIlllI({1: int(clan_id)})
         enc = bytes.fromhex(eng.IllIlIlIlIlI(pb.hex()))
 
-        status_code, snippet = await asyncio.to_thread(self._post_request_join_clan_sync, surl, headers, enc)
+        try:
+            status_code, snippet = await asyncio.wait_for(
+                asyncio.to_thread(self._post_request_join_clan_sync, surl, headers, enc),
+                timeout=20.0,
+            )
+        except asyncio.TimeoutError:
+            return False, "clan join request timed out (20s)", game_id
         if status_code == 200:
             return True, str(ld.get("nickname") or game_id or uid), game_id
         return False, f"HTTP {status_code} ({snippet or 'rejected'})", game_id
@@ -878,6 +946,7 @@ class EngineController:
         user_id: int,
         account_dicts: List[Dict[str, Any]],
         clan_id: str,
+        progress_cb: Optional[Callable[[int, int, int, int], Any]] = None,
     ) -> Dict[str, Any]:
         if not account_dicts:
             return {
@@ -888,27 +957,51 @@ class EngineController:
                 "failed_uids": [],
                 "errors": [],
             }
-        self.engine  # Ensure engine is loaded
+        await self._ensure_engine()
         default_reg = str(self.bot.config.get("default_region", "BD"))
         self.bot.enqueue_log("GUILD", f"[User {user_id}] Joining {len(account_dicts)} account(s) to clan {clan_id}...")
         target_copies = [dict(a) for a in account_dicts]
+        total = len(target_copies)
         was_running = self.is_user_running(user_id)
         sem = asyncio.Semaphore(3)
 
         async def _one(acc: Dict[str, Any]) -> Tuple[Dict[str, Any], bool, str, Optional[str]]:
             async with sem:
                 try:
-                    ok, info, game_id = await self._join_single_clan_direct(
-                        str(acc["uid"]),
-                        str(acc["password"]),
-                        clan_id,
-                        str(acc.get("region") or default_reg).upper(),
+                    ok, info, game_id = await asyncio.wait_for(
+                        self._join_single_clan_direct(
+                            str(acc["uid"]),
+                            str(acc["password"]),
+                            clan_id,
+                            str(acc.get("region") or default_reg).upper(),
+                        ),
+                        timeout=45.0,
                     )
-                except Exception as exc:
+                except asyncio.TimeoutError:
+                    ok, info, game_id = False, "timed out after 45s", None
+                except BaseException as exc:
                     ok, info, game_id = False, str(exc), None
                 return acc, ok, info, game_id
 
-        results = await asyncio.gather(*(_one(acc) for acc in target_copies))
+        results: List[Tuple[Dict[str, Any], bool, str, Optional[str]]] = []
+        done_count = 0
+        ok_so_far = 0
+        fail_so_far = 0
+        for coro in asyncio.as_completed([_one(acc) for acc in target_copies]):
+            acc, ok, info, game_id = await coro
+            results.append((acc, ok, info, game_id))
+            done_count += 1
+            if ok:
+                ok_so_far += 1
+            else:
+                fail_so_far += 1
+            if progress_cb and (done_count == total or done_count == 1 or done_count % 3 == 0):
+                try:
+                    maybe = progress_cb(done_count, total, ok_so_far, fail_so_far)
+                    if asyncio.iscoroutine(maybe):
+                        await maybe
+                except BaseException:
+                    pass
         joined = 0
         failed_auth_uids: Set[str] = set()
         failed_display: List[str] = []
@@ -1579,9 +1672,23 @@ def register_commands(bot: AvniDiscordBot) -> None:
                     return
 
             await interaction.edit_original_response(
-                content=f"Joining **{len(selected)}** account(s) to clan `{clean_clan}`..."
+                content=f"Joining **{len(selected)}** account(s) to clan `{clean_clan}` (loading engine if needed)..."
             )
-            res = await bot.controller.join_clan_for_user(uid, selected, clean_clan)
+
+            async def _on_join_progress(done_n: int, total_n: int, ok_n: int, fail_n: int) -> None:
+                await interaction.edit_original_response(
+                    content=(
+                        f"Joining clan `{clean_clan}`: **{done_n}/{total_n}** checked "
+                        f"(`{ok_n}` joined, `{fail_n}` failed)..."
+                    )
+                )
+
+            res = await bot.controller.join_clan_for_user(
+                uid,
+                selected,
+                clean_clan,
+                progress_cb=_on_join_progress,
+            )
             joined = res["joined"]
             total = res["total"]
             color = discord.Color.green() if joined == total else (
@@ -1809,6 +1916,21 @@ def register_commands(bot: AvniDiscordBot) -> None:
         bot.config["log_channel_id"] = target.id
         save_config(bot.config)
         await interaction.response.send_message(f"Live log channel set to <#{target.id}> (`{target.id}`).", ephemeral=True)
+
+    @bot.tree.error
+    async def on_app_command_error(
+        interaction: discord.Interaction,
+        error: app_commands.AppCommandError,
+    ) -> None:
+        msg = f"Command failed: `{error}`"
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except BaseException:
+            pass
+        bot.enqueue_log("ERROR", f"Slash command error ({getattr(interaction.command, 'name', '?')}): {error}")
 
 
 def run() -> None:
