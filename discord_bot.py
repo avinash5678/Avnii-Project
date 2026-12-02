@@ -192,14 +192,18 @@ def update_user_account_stats(user_id: int, stats_by_uid: Dict[str, Dict[str, An
 
             new_total_matches = base_matches + run_matches
             new_total_exp = base_exp + run_exp
+            game_id = str(live.get("_game_id") or "").strip()
             if (
                 new_total_matches != acc.get("total_matches")
                 or new_total_exp != acc.get("total_exp_gained")
                 or live.get("level") != acc.get("level")
                 or live.get("status") != acc.get("last_status")
+                or (game_id and game_id != acc.get("account_id"))
             ):
                 acc["total_matches"] = new_total_matches
                 acc["total_exp_gained"] = new_total_exp
+                if game_id:
+                    acc["account_id"] = game_id
                 if live.get("level") is not None:
                     acc["level"] = live.get("level")
                 if live.get("exp") is not None:
@@ -209,6 +213,31 @@ def update_user_account_stats(user_id: int, stats_by_uid: Dict[str, Dict[str, An
                 changed = True
         if changed:
             _write_user_list_unlocked(path, existing)
+
+
+def _game_uid(acc: Dict[str, Any]) -> str:
+    """Return the Free Fire in-game player UID when known, falling back to auth UID."""
+    gid = str(acc.get("account_id") or "").strip()
+    return gid or str(acc.get("uid") or "?")
+
+
+def _match_user_accounts(saved: List[Dict[str, Any]], raw_target: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Match accounts by either in-game account_id or auth uid."""
+    tokens = [tok for tok in re.split(r"[\s,]+", raw_target.strip()) if tok]
+    matched: List[Dict[str, Any]] = []
+    seen_auth: Set[str] = set()
+    matched_tokens: Set[str] = set()
+    for acc in saved:
+        auth_id = str(acc.get("uid") or "").strip()
+        game_id = str(acc.get("account_id") or "").strip()
+        hits = [t for t in tokens if t in (auth_id, game_id)]
+        if hits:
+            matched_tokens.update(hits)
+            if auth_id and auth_id not in seen_auth:
+                seen_auth.add(auth_id)
+                matched.append(acc)
+    not_found = sorted(set(tokens) - matched_tokens)
+    return matched, not_found
 
 
 def delete_user_accounts(user_id: int, target_uids: Optional[Set[str]] = None) -> Tuple[int, int]:
@@ -290,20 +319,37 @@ class EngineController:
         self.user_memory[user_id] = {str(a["uid"]): a for a in accs}
         return accs
 
+    def _resolve_live_account(self, auth_uid: str, acc: Optional[Dict[str, Any]] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        st = self.state
+        candidates: List[str] = []
+        if acc and acc.get("account_id"):
+            candidates.append(str(acc["account_id"]).strip())
+        mapped_gid = st.auth_to_game_id.get(auth_uid) if hasattr(st, "auth_to_game_id") else None
+        if mapped_gid:
+            candidates.append(str(mapped_gid).strip())
+        candidates.append(auth_uid)
+        for key in candidates:
+            if key and key in st.accounts:
+                return st.accounts[key], (str(mapped_gid or (acc.get("account_id") if acc else "") or "").strip() or None)
+        return None, (str(mapped_gid).strip() if mapped_gid else None)
+
     def sync_user_stats(self, user_id: int) -> None:
         if self._engine is None:
             return
         workers = self.user_workers.get(user_id, {})
-        owned = set(self.user_memory.get(user_id, {}).keys()) | set(workers.keys())
+        mem = self.user_memory.get(user_id, {})
+        owned = set(mem.keys()) | set(workers.keys())
         if not owned:
             return
         run_id = self.user_run_id.get(user_id, "init")
         stats_by_uid: Dict[str, Dict[str, Any]] = {}
         for uid in owned:
-            live = self.state.accounts.get(uid)
+            live, game_id = self._resolve_live_account(uid, mem.get(uid))
             if live:
                 copy_live = dict(live)
                 copy_live["_run_id"] = run_id
+                if game_id:
+                    copy_live["_game_id"] = game_id
                 stats_by_uid[uid] = copy_live
         if stats_by_uid:
             update_user_account_stats(user_id, stats_by_uid)
@@ -358,6 +404,21 @@ class EngineController:
     def is_any_running(self) -> bool:
         return any(self.is_user_running(uid) for uid in list(self.user_workers))
 
+    def _clear_engine_state(self, user_id: int, auth_uid: str) -> None:
+        st = self.state
+        acc = self.user_memory.get(user_id, {}).get(auth_uid)
+        game_id = str(acc.get("account_id") or "").strip() if acc else ""
+        if hasattr(st, "auth_to_game_id"):
+            mapped = st.auth_to_game_id.pop(auth_uid, None)
+            if mapped and not game_id:
+                game_id = str(mapped).strip()
+        if game_id and hasattr(st, "game_to_auth_id"):
+            st.game_to_auth_id.pop(game_id, None)
+        for key in (auth_uid, game_id):
+            if key:
+                st.account_workers.pop(key, None)
+                st.accounts.pop(key, None)
+
     async def stop_specific_user_workers(self, user_id: int, target_uids: Set[str]) -> int:
         if self._engine is None or not target_uids:
             return 0
@@ -367,8 +428,7 @@ class EngineController:
         to_await: List[asyncio.Task] = []
         for uid in list(target_uids):
             task = workers.pop(uid, None)
-            self.state.account_workers.pop(uid, None)
-            self.state.accounts.pop(uid, None)
+            self._clear_engine_state(user_id, uid)
             if task is not None:
                 if not task.done():
                     task.cancel()
@@ -393,8 +453,7 @@ class EngineController:
         cancelled = 0
         tasks_to_await: List[asyncio.Task] = []
         for uid, task in workers.items():
-            self.state.account_workers.pop(uid, None)
-            self.state.accounts.pop(uid, None)
+            self._clear_engine_state(user_id, uid)
             if not task.done():
                 task.cancel()
                 cancelled += 1
@@ -460,70 +519,50 @@ class EngineController:
         self.bot.enqueue_log("BOOT", f"User {user_id} launched {len(user_map)} bot(s) across {squad_count} Squad(s)")
         return len(user_map)
 
-    def _join_clan_batch(
-        self,
-        user_id: int,
-        accounts: List[Dict[str, Any]],
-        clan_id: str,
-        default_region: str,
-    ) -> Tuple[int, Set[str], List[str]]:
-        if not accounts:
-            return 0, set(), []
+    def _post_request_join_clan_sync(self, surl: str, headers: Dict[str, str], enc: bytes) -> Tuple[int, str]:
         eng = self.engine
-        joined = 0
-        failed_uids: Set[str] = set()
-        errors: List[str] = []
-        with ThreadPoolExecutor(max_workers=min(5, len(accounts))) as pool:
-            fut_map = {
-                pool.submit(
-                    eng.llIIIlIIlIllII,
-                    str(a["uid"]),
-                    str(a["password"]),
-                    clan_id,
-                    str(a.get("region") or default_region).upper(),
-                ): a
-                for a in accounts
-            }
-            for fut in as_completed(fut_map):
-                acc = fut_map[fut]
-                uid_str = str(acc["uid"])
-                try:
-                    ok, info = fut.result()
-                except Exception as exc:
-                    ok, info = False, str(exc)
-                if ok:
-                    joined += 1
-                    acc["clan_id"] = str(clan_id)
-                else:
-                    failed_uids.add(uid_str)
-                    msg = f"Guild join failed for {uid_str}: {info}"
-                    self.bot.enqueue_log("WARN", msg)
-                    if len(errors) < 5:
-                        errors.append(msg)
-        return joined, failed_uids, errors
+        sess = eng.lllllIlIIlIlllII()
+        try:
+            resp = sess.post(
+                f"{surl}/RequestJoinClan",
+                headers=headers,
+                data=enc,
+                timeout=15,
+                verify=False,
+            )
+            return resp.status_code, resp.text.strip().replace("\n", " ")[:120]
+        finally:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
-    def _join_clan_sync(
+    async def _join_single_clan_direct(
         self,
-        user_id: int,
-        accounts: List[Dict[str, Any]],
+        uid: str,
+        password: str,
         clan_id: str,
-    ) -> Dict[str, Any]:
-        default_reg = str(self.bot.config.get("default_region", "BD"))
-        self.bot.enqueue_log("GUILD", f"[User {user_id}] Joining {len(accounts)} account(s) to clan {clan_id}...")
-        target_copies = [dict(a) for a in accounts]
-        joined, failed_uids, errors = self._join_clan_batch(user_id, target_copies, clan_id, default_reg)
-        succeeded = [a for a in target_copies if str(a["uid"]) not in failed_uids]
-        if succeeded:
-            save_user_accounts(user_id, succeeded)
-            self.refresh_user_memory(user_id)
-        return {
-            "ok": True,
-            "joined": joined,
-            "total": len(target_copies),
-            "clan_id": str(clan_id),
-            "failed_uids": sorted(failed_uids),
-            "errors": errors,
-        }
+        region: str,
+    ) -> Tuple[bool, str, Optional[str]]:
+        """Log in directly on the active loop and POST /RequestJoinClan."""
+        eng = self.engine
+        ld = await eng.IIlIlllIlIllll(str(uid), str(password), region)
+        if not isinstance(ld, dict) or not ld.get("token") or not ld.get("server_url"):
+            return False, "login failed (check region or proxy)", None
+
+        game_id = str(ld.get("account_id") or "").strip() or None
+        surl = str(ld["server_url"]).rstrip("/")
+        if not surl.startswith("http"):
+            surl = "https://" + surl
+        rel_ver = str(ld.get("release_version") or eng.RELEASE_VERSION)
+        headers = eng.lllIlIIlIlIlllI(ld["token"], surl, rel_ver)
+        pb = eng.llIIIlIIlllI({1: int(clan_id)})
+        enc = bytes.fromhex(eng.IllIlIlIlIlI(pb.hex()))
+
+        status_code, snippet = await asyncio.to_thread(self._post_request_join_clan_sync, surl, headers, enc)
+        if status_code == 200:
+            return True, str(ld.get("nickname") or game_id or uid), game_id
+        return False, f"HTTP {status_code} ({snippet or 'rejected'})", game_id
 
     async def join_clan_for_user(
         self,
@@ -531,7 +570,73 @@ class EngineController:
         account_dicts: List[Dict[str, Any]],
         clan_id: str,
     ) -> Dict[str, Any]:
-        return await asyncio.to_thread(self._join_clan_sync, user_id, account_dicts, clan_id)
+        if not account_dicts:
+            return {
+                "ok": True,
+                "joined": 0,
+                "total": 0,
+                "clan_id": str(clan_id),
+                "failed_uids": [],
+                "errors": [],
+            }
+        self.engine  # Ensure engine is loaded
+        default_reg = str(self.bot.config.get("default_region", "BD"))
+        self.bot.enqueue_log("GUILD", f"[User {user_id}] Joining {len(account_dicts)} account(s) to clan {clan_id}...")
+        target_copies = [dict(a) for a in account_dicts]
+        was_running = self.is_user_running(user_id)
+        sem = asyncio.Semaphore(3)
+
+        async def _one(acc: Dict[str, Any]) -> Tuple[Dict[str, Any], bool, str, Optional[str]]:
+            async with sem:
+                try:
+                    ok, info, game_id = await self._join_single_clan_direct(
+                        str(acc["uid"]),
+                        str(acc["password"]),
+                        clan_id,
+                        str(acc.get("region") or default_reg).upper(),
+                    )
+                except Exception as exc:
+                    ok, info, game_id = False, str(exc), None
+                return acc, ok, info, game_id
+
+        results = await asyncio.gather(*(_one(acc) for acc in target_copies))
+        joined = 0
+        failed_auth_uids: Set[str] = set()
+        failed_display: List[str] = []
+        errors: List[str] = []
+        for acc, ok, info, game_id in results:
+            auth_uid = str(acc["uid"])
+            if game_id:
+                acc["account_id"] = game_id
+                if not was_running and self._engine is not None:
+                    self.state.accounts.pop(game_id, None)
+            disp_uid = _game_uid(acc)
+            if ok:
+                joined += 1
+                acc["clan_id"] = str(clan_id)
+            else:
+                failed_auth_uids.add(auth_uid)
+                failed_display.append(disp_uid)
+                msg = f"Guild join failed for {disp_uid}: {info}"
+                self.bot.enqueue_log("WARN", msg)
+                if len(errors) < 5:
+                    errors.append(msg)
+
+        updated = [
+            a for a in target_copies
+            if str(a["uid"]) not in failed_auth_uids or a.get("account_id")
+        ]
+        if updated:
+            await asyncio.to_thread(save_user_accounts, user_id, updated)
+            self.refresh_user_memory(user_id)
+        return {
+            "ok": True,
+            "joined": joined,
+            "total": len(target_copies),
+            "clan_id": str(clan_id),
+            "failed_uids": sorted(failed_display),
+            "errors": errors,
+        }
 
     def _create_accounts_sync(
         self,
@@ -641,7 +746,7 @@ class EngineController:
                         cnt = len(accounts)
                         self.bot.enqueue_log(
                             "CREATE",
-                            f"[User {user_id}] [{cnt}/{target_count}] {res.get('name')} | UID:{res.get('uid')}",
+                            f"[User {user_id}] [{cnt}/{target_count}] {res.get('name')} | UID:{_game_uid(res)}",
                         )
                         notify(f"Creating `{region}` accounts: **{cnt}/{target_count}** created...")
                         if cnt >= target_count:
@@ -698,16 +803,6 @@ class EngineController:
                 detail += " — Garena/DataDome blocked this cloud server IP."
             return {"ok": False, "error": detail}
 
-        joined = 0
-        failed_uids: Set[str] = set()
-        if clan_id:
-            notify(f"Created {len(accounts)} account(s). Auto-joining guild `{clan_id}`...")
-            self.bot.enqueue_log("GUILD", f"[User {user_id}] Auto-joining {len(accounts)} accounts to guild {clan_id}...")
-            joined, failed_uids, _ = self._join_clan_batch(user_id, accounts, clan_id, region)
-            for acc in accounts:
-                if str(acc["uid"]) in failed_uids:
-                    acc["clan_id"] = ""
-
         added, total_saved = save_user_accounts(user_id, accounts)
         self.refresh_user_memory(user_id)
         return {
@@ -715,7 +810,8 @@ class EngineController:
             "accounts": accounts,
             "added": added,
             "total_saved": total_saved,
-            "joined": joined,
+            "joined": 0,
+            "join_errors": [],
             "clan_id": clan_id,
             "region": region,
             "elapsed": time.time() - started_at,
@@ -732,9 +828,24 @@ class EngineController:
     ) -> Dict[str, Any]:
         self.user_creating.add(user_id)
         try:
-            return await asyncio.to_thread(
-                self._create_accounts_sync, user_id, squads * 4, region, clan_id, progress_cb
+            res = await asyncio.to_thread(
+                self._create_accounts_sync, user_id, squads * 4, region, None, progress_cb
             )
+            if not res.get("ok"):
+                return res
+            if clan_id:
+                if progress_cb:
+                    progress_cb(f"Created {len(res['accounts'])} account(s). Joining clan `{clan_id}`...")
+                join_res = await self.join_clan_for_user(user_id, res["accounts"], clan_id)
+                res["joined"] = join_res["joined"]
+                res["join_errors"] = join_res["errors"]
+                res["clan_id"] = clan_id
+                owned_auth = {str(a["uid"]) for a in res["accounts"]}
+                refreshed = await asyncio.to_thread(self.refresh_user_memory, user_id)
+                updated_accs = [a for a in refreshed if str(a.get("uid")) in owned_auth]
+                if updated_accs:
+                    res["accounts"] = updated_accs
+            return res
         finally:
             self.user_creating.discard(user_id)
 
@@ -931,7 +1042,8 @@ class AvniDiscordBot(discord.Client):
 
         for acc in saved:
             uid = str(acc.get("uid"))
-            live = st.accounts.get(uid) if st else None
+            disp_uid = _game_uid(acc)
+            live, _ = self.controller._resolve_live_account(uid, acc) if (st and running) else (None, None)
             status = str(live.get("status") if live else acc.get("last_status", "SAVED"))
             if running and status.upper() in ("ONLINE", "IN_MATCH", "SEARCHING"):
                 online += 1
@@ -943,7 +1055,7 @@ class AvniDiscordBot(discord.Client):
             total_exp += e_count
             if len(preview_lines) < 15:
                 preview_lines.append(
-                    f"• `{uid}` | {acc.get('name', '?')} | {status} | M:{m_count} | +EXP:{e_count}"
+                    f"• `{disp_uid}` | {acc.get('name', '?')} | {status} | M:{m_count} | +EXP:{e_count}"
                 )
 
         if len(saved) > 15:
@@ -1059,14 +1171,16 @@ def register_commands(bot: AvniDiscordBot) -> None:
             embed.add_field(name="Universal Bio", value=f"`{UNIVERSAL_BIO}`", inline=False)
             if clean_clan:
                 embed.add_field(name="Guild Joined", value=f"{res['joined']}/{len(accs)} (`{clean_clan}`)", inline=True)
+                if res.get("join_errors"):
+                    embed.add_field(name="Guild Join Details", value="\n".join(res["join_errors"])[:1024], inline=False)
             embed.add_field(name="Your Memory Total", value=f"{res['total_saved']} (+{res['added']} new)", inline=True)
             if auto_start:
                 embed.add_field(name="Your Workers Launched", value=str(launched), inline=True)
 
-            lines = [f"• `{a['uid']}` — {a.get('name', '?')}" for a in accs[:15]]
+            lines = [f"• `{_game_uid(a)}` — {a.get('name', '?')}" for a in accs[:15]]
             if len(accs) > 15:
                 lines.append(f"... and {len(accs) - 15} more")
-            embed.add_field(name="Your Created IDs", value="\n".join(lines)[:1024], inline=False)
+            embed.add_field(name="Your In-Game UIDs", value="\n".join(lines)[:1024], inline=False)
             await interaction.edit_original_response(content=None, embed=embed)
         except BaseException as exc:
             print(f"[DISCORD] /create error for {uid}: {exc}")
@@ -1126,11 +1240,7 @@ def register_commands(bot: AvniDiscordBot) -> None:
             selected = saved
             missing_uids: List[str] = []
             if target and target.strip() and target.strip().upper() != "ALL":
-                requested = [tok for tok in re.split(r"[\s,]+", target.strip()) if tok]
-                req_set = set(requested)
-                selected = [a for a in saved if str(a.get("uid")) in req_set]
-                owned_set = {str(a.get("uid")) for a in saved}
-                missing_uids = sorted(req_set - owned_set)
+                selected, missing_uids = _match_user_accounts(saved, target)
                 if not selected:
                     await interaction.edit_original_response(
                         content="None of those UIDs exist in your private memory."
@@ -1293,7 +1403,7 @@ def register_commands(bot: AvniDiscordBot) -> None:
         embed.add_field(name="Universal Bio", value=f"`{UNIVERSAL_BIO}`", inline=True)
 
         preview = [
-            f"• `{a.get('uid')}` — {a.get('name', '?')} ({a.get('region', '?')}) | M:{a.get('total_matches', 0)} | +EXP:{a.get('total_exp_gained', 0)}"
+            f"• `{_game_uid(a)}` — {a.get('name', '?')} ({a.get('region', '?')}) | M:{a.get('total_matches', 0)} | +EXP:{a.get('total_exp_gained', 0)}"
             for a in saved[-15:]
         ]
         if len(saved) > 15:
@@ -1332,23 +1442,22 @@ def register_commands(bot: AvniDiscordBot) -> None:
             )
             return
 
-        requested = {tok for tok in re.split(r"[\s,]+", cleaned) if tok}
-        matched = requested & owned_uids
-        not_found = requested - owned_uids
-
-        if not matched:
+        matched_accs, not_found = _match_user_accounts(saved, cleaned)
+        if not matched_accs:
             await interaction.followup.send(
                 "None of those UIDs exist in your private memory. (You can only delete your own accounts.)",
                 ephemeral=True,
             )
             return
 
-        await bot.controller.stop_specific_user_workers(user_id, matched)
-        deleted, remaining = await asyncio.to_thread(delete_user_accounts, user_id, matched)
+        matched_auth = {str(a["uid"]) for a in matched_accs}
+        matched_disp = sorted(_game_uid(a) for a in matched_accs)
+        await bot.controller.stop_specific_user_workers(user_id, matched_auth)
+        deleted, remaining = await asyncio.to_thread(delete_user_accounts, user_id, matched_auth)
         bot.controller.refresh_user_memory(user_id)
-        msg = f"Deleted **{deleted}** account(s): {', '.join(f'`{u}`' for u in sorted(matched))}. Remaining in memory: **{remaining}**."
+        msg = f"Deleted **{deleted}** account(s): {', '.join(f'`{u}`' for u in matched_disp)}. Remaining in memory: **{remaining}**."
         if not_found:
-            msg += f"\nNot found in your accounts: {', '.join(f'`{u}`' for u in sorted(not_found))}."
+            msg += f"\nNot found in your accounts: {', '.join(f'`{u}`' for u in not_found)}."
         await interaction.followup.send(msg, ephemeral=True)
 
     @bot.tree.command(name="setlogchannel", description="(Admin) Set the Discord channel for live engine logs")
