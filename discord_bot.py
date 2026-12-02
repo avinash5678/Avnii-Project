@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import discord
+from aiohttp import web
 from discord import app_commands
 from discord.ext import commands, tasks
 
@@ -590,6 +591,30 @@ class AvniDiscordBot(commands.Bot):
         self.config = config
         self.controller = EngineController(self)
         self.log_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=300)
+        self._web_runner: Optional[web.AppRunner] = None
+
+    async def _start_health_server(self) -> None:
+        port_raw = os.environ.get("PORT", "").strip()
+        if not port_raw:
+            return
+        port = int(port_raw)
+
+        async def health(_request: web.Request) -> web.Response:
+            return web.json_response({
+                "status": "ok",
+                "service": "Avnii Project",
+                "ready": self.is_ready(),
+                "active_users": len(self.controller.user_workers),
+            })
+
+        app = web.Application()
+        app.router.add_get("/", health)
+        app.router.add_get("/health", health)
+        self._web_runner = web.AppRunner(app)
+        await self._web_runner.setup()
+        site = web.TCPSite(self._web_runner, "0.0.0.0", port)
+        await site.start()
+        print(f"[HTTP] Health server listening on 0.0.0.0:{port}")
 
     def is_admin(self, interaction: discord.Interaction) -> bool:
         allowed = [int(x) for x in self.config.get("allowed_user_ids", []) if str(x).isdigit()]
@@ -613,6 +638,7 @@ class AvniDiscordBot(commands.Bot):
             pass
 
     async def setup_hook(self) -> None:
+        await self._start_health_server()
         loaded = await asyncio.to_thread(self.controller.preload_memory)
         print(f"[MEMORY] Preloaded {loaded} account(s) across {len(self.controller.user_memory)} user(s).")
         self.flush_logs_task.start()
@@ -700,6 +726,9 @@ class AvniDiscordBot(commands.Bot):
 
     async def close(self) -> None:
         await self.controller.stop_all_workers()
+        if self._web_runner is not None:
+            await self._web_runner.cleanup()
+            self._web_runner = None
         await super().close()
 
     @flush_logs_task.before_loop
