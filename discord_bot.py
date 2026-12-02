@@ -72,6 +72,10 @@ def load_config() -> Dict[str, Any]:
     env_token = os.environ.get("DISCORD_TOKEN", "").strip()
     if env_token:
         cfg["discord_token"] = env_token
+    proxy_url = os.environ.get("PROXY_URL", "").strip() or str(cfg.get("proxy_url", "")).strip()
+    if proxy_url:
+        os.environ.setdefault("HTTP_PROXY", proxy_url)
+        os.environ.setdefault("HTTPS_PROXY", proxy_url)
     return cfg
 
 
@@ -479,6 +483,10 @@ class EngineController:
         if not vc:
             return {"ok": False, "error": f"Failed to fetch version config for {region}"}
 
+        vc_list = [vc]
+        if len(vc) >= 5 and "100067.connect.garena.com" in str(vc[3]):
+            vc_list.append((vc[0], vc[1], vc[2], "https://ffmconnect.live.gop.garenanow.com", vc[4]))
+
         release_ver, game_ver = vc[0], vc[1]
         self.bot.enqueue_log(
             "CREATE",
@@ -493,6 +501,7 @@ class EngineController:
             "fails": 0,
             "cooldown_until": 0.0,
             "rl_rounds": 0,
+            "vc_idx": 0,
             "last_error": "",
             "rate_limited": False,
         }
@@ -523,13 +532,14 @@ class EngineController:
                         done_evt.set()
                         return
                     wait_sec = rl_state["cooldown_until"] - time.time()
+                    cur_vc = vc_list[rl_state["vc_idx"]]
                 if wait_sec > 0:
                     time.sleep(min(wait_sec, 1.0))
                     continue
 
                 try:
                     eng.IIIllllIlIIIl = UNIVERSAL_BIO
-                    res = eng.lllIIl(region=region, vc=vc)
+                    res = eng.lllIIl(region=region, vc=cur_vc)
                 except Exception as exc:
                     with lock:
                         rl_state["last_error"] = f"{type(exc).__name__}: {exc}"
@@ -563,18 +573,26 @@ class EngineController:
                         if cnt >= target_count:
                             done_evt.set()
                             return
+                    time.sleep(0.8)
                 elif res == "RATE_LIMIT":
                     with lock:
                         rl_state["rate_limited"] = True
+                        if rl_state["vc_idx"] + 1 < len(vc_list):
+                            rl_state["vc_idx"] += 1
+                            alt_host = vc_list[rl_state["vc_idx"]][3]
+                            self.bot.enqueue_log("WARN", f"HTTP 429 on primary host, switching to {alt_host}")
+                            notify(f"Primary host rate-limited (429), retrying with `{alt_host}`...")
+                            continue
                         now = time.time()
                         if now >= rl_state["cooldown_until"]:
                             rl_state["rl_rounds"] += 1
-                            delay = min(10 * rl_state["rl_rounds"], 60)
+                            delay = min(10 * rl_state["rl_rounds"], 30)
                             rl_state["cooldown_until"] = now + delay
                             self.bot.enqueue_log("WARN", f"Rate limited by server, cooling down {delay}s")
-                            notify(f"Rate limited by Garena server, waiting {delay}s ({len(accounts)}/{target_count})...")
-                            if rl_state["rl_rounds"] >= 3 and not accounts:
-                                rl_state["last_error"] = "Rate limited by Garena/DataDome on this server IP"
+                            notify(f"Rate limited by Garena (429), waiting {delay}s ({len(accounts)}/{target_count})...")
+                            if rl_state["rl_rounds"] >= 2 and not accounts:
+                                if not rl_state["last_error"]:
+                                    rl_state["last_error"] = "HTTP 429 rate limit on Garena guest:register"
                                 done_evt.set()
                                 return
                 else:
@@ -587,7 +605,7 @@ class EngineController:
                     time.sleep(0.5)
 
         try:
-            threads = [threading.Thread(target=worker, daemon=True) for _ in range(3)]
+            threads = [threading.Thread(target=worker, daemon=True) for _ in range(2)]
             for t in threads:
                 t.start()
             for t in threads:
@@ -600,6 +618,8 @@ class EngineController:
             detail = rl_state["last_error"] or "No verified accounts returned by Garena endpoints."
             if "BR_FFI_BLOCKED_IND_REGION_LOGIN" in detail:
                 detail += " — Try creating with region `IND` instead of `BD` from this server IP."
+            elif "429" in detail or rl_state["rate_limited"]:
+                detail += " — Render's shared cloud IP is rate-limited by Garena. Set a `PROXY_URL` env var in Render or run `discord_bot.py` on your own IP/Termux."
             elif "HTTP 403" in detail:
                 detail += " — Garena/DataDome blocked this cloud server IP."
             return {"ok": False, "error": detail}
