@@ -437,6 +437,12 @@ class EngineController:
                         ) from exc
                     self._engine = engine_mod
                     self._engine.IIIllllIlIIIl = UNIVERSAL_BIO
+                    async def _disabled_process_restart(*_args, **_kwargs) -> None:
+                        self.bot.enqueue_log(
+                            "WARN",
+                            "Suppressed main.py process restart (IIIIlIlIlllllIIl) in Discord multi-user mode.",
+                        )
+                    self._engine.IIIIlIlIlllllIIl = _disabled_process_restart
                     self._hook_logs()
         return self._engine
 
@@ -636,8 +642,9 @@ class EngineController:
             await asyncio.sleep(0.25)
 
         self.user_workers[user_id] = user_map
-        if not self.watchdog_task or self.watchdog_task.done():
-            self.watchdog_task = asyncio.create_task(eng.IIIIlIlIIl())
+        # Do NOT launch main.py's standalone CLI watchdog (eng.IIIIlIlIIl):
+        # in multi-user Discord mode it triggers os.execv/os._exit after 90s
+        # without an active match and wipes every user's running workers.
 
         squad_count = len({s for *_, s in valid})
         self.bot.enqueue_log("BOOT", f"User {user_id} launched {len(user_map)} bot(s) across {squad_count} Squad(s)")
